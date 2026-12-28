@@ -6,6 +6,8 @@
 
 **Ferrous** is a Rust web runtime, DOM/layout/raster engine, and site-to-binary packager built on top of [FerricJS](https://github.com/SujalChoudhari/FerricJS). It compiles local web bundles (`dist/` folders) or live `http(s)://` sites into standalone native executables.
 
+[Usage](docs/USAGE.md) · [Architecture](docs/ARCHITECTURE.md) · [Web APIs](docs/WEB-APIS.md)
+
 ## Workspace Architecture
 
 ```text
