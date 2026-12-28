@@ -1,0 +1,3 @@
+[submodule "vendor/ferricjs"]
+	path = vendor/ferricjs
+	url = https://github.com/SujalChoudhari/FerricJS.git

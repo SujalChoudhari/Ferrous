@@ -1,0 +1,9 @@
+[package]
+name = "ferrous-web-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+boa_engine = "=0.22.0"
+ferricjs = { path = "../../vendor/ferricjs", default-features = false }

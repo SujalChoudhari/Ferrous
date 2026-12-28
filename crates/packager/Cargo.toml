@@ -1,0 +1,14 @@
+[package]
+name = "ferrous-packager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ferrous"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+ferrous-dom-engine = { path = "../dom-engine" }
+ferrous-web-runtime = { path = "../web-runtime" }
