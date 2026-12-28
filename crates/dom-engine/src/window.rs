@@ -10,10 +10,17 @@ use winit::{
     window::{Window, WindowAttributes, WindowId},
 };
 
-/// Returns `true` if a graphical display server (X11 or Wayland) is available.
+/// Returns `true` if a graphical display server is available.
 pub fn has_display() -> bool {
-    std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        true
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    }
 }
 
 /// Host callbacks invoked by the native window loop.

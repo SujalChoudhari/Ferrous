@@ -54,7 +54,9 @@ fn ferrous_build_packages_multi_chunk_bundle_with_wasm_into_standalone_binary() 
     .unwrap();
 
     let out_dir = tempfile::tempdir().unwrap();
-    let bin_path = out_dir.path().join("my-web-app");
+    let bin_path = out_dir
+        .path()
+        .join(format!("my-web-app{}", std::env::consts::EXE_SUFFIX));
 
     let build_out = Command::new(ferrous_bin())
         .args([
@@ -78,7 +80,7 @@ fn ferrous_build_packages_multi_chunk_bundle_with_wasm_into_standalone_binary() 
     drop(dist);
 
     let run_out = Command::new(&bin_path)
-        .current_dir("/tmp")
+        .current_dir(std::env::temp_dir())
         .output()
         .expect("run compiled web binary");
 

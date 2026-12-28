@@ -365,6 +365,16 @@ pub fn default_storage_dir() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(custom));
     }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        return Some(PathBuf::from(local_app_data).join("Ferrous").join("default"));
+    }
+    if let Some(user_profile) = std::env::var_os("USERPROFILE") {
+        return Some(
+            PathBuf::from(user_profile)
+                .join(".ferrous")
+                .join("default"),
+        );
+    }
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/ferrous/default"))
 }
 

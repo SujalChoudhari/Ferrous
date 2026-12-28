@@ -71,7 +71,9 @@ fn spawn_live_site_server() -> (u16, std::thread::JoinHandle<()>) {
 fn ferrous_build_ingests_live_url_with_cookie_jar_and_remote_fetch_fallback() {
     let (port, _srv) = spawn_live_site_server();
     let out_dir = tempfile::tempdir().unwrap();
-    let bin_path = out_dir.path().join("live-app");
+    let bin_path = out_dir
+        .path()
+        .join(format!("live-app{}", std::env::consts::EXE_SUFFIX));
     let url = format!("http://127.0.0.1:{port}/");
 
     let build_out = Command::new(ferrous_bin())
@@ -88,7 +90,7 @@ fn ferrous_build_ingests_live_url_with_cookie_jar_and_remote_fetch_fallback() {
 
     let run_out = Command::new(&bin_path)
         .arg("--headless")
-        .current_dir("/tmp")
+        .current_dir(std::env::temp_dir())
         .output()
         .expect("run compiled live binary");
 

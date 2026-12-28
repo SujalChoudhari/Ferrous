@@ -437,7 +437,8 @@ fn main() -> ExitCode {{
     }
 
     let profile = if release { "release" } else { "debug" };
-    let built_bin = target_dir.join(profile).join("ferrous-app");
+    let bin_name = format!("ferrous-app{}", std::env::consts::EXE_SUFFIX);
+    let built_bin = target_dir.join(profile).join(bin_name);
     if let Some(parent) = output.parent()
         && !parent.as_os_str().is_empty()
     {
