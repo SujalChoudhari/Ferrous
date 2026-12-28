@@ -1,4 +1,4 @@
-//! 2D software rasterizer powered by `tiny-skia`.
+//! 2D software rasterizer powered by `tiny-skia`, `resvg`, and system TrueType fonts.
 
 use std::collections::HashMap;
 
@@ -10,8 +10,18 @@ use crate::{
     dom::{DomTree, NodeId, NodeKind},
     layout::LayoutResult,
     media::{Canvas2d, DecodedImage},
-    style::DisplayMode,
+    style::{DisplayMode, TextAlign},
+    text::{draw_text_ttf, measure_text, normalize_whitespace},
 };
+
+fn apply_opacity(rgba: [u8; 4], opacity: f32) -> [u8; 4] {
+    if opacity >= 0.999 {
+        rgba
+    } else {
+        let a = (f32::from(rgba[3]) * opacity.clamp(0.0, 1.0)).round() as u8;
+        [rgba[0], rgba[1], rgba[2], a]
+    }
+}
 
 /// Render `tree` + `layout` into an RGBA8 `Pixmap` of size `(width, height)`.
 pub fn render_to_pixmap(
@@ -23,7 +33,19 @@ pub fn render_to_pixmap(
     height: u32,
 ) -> Pixmap {
     let mut pixmap = Pixmap::new(width.max(1), height.max(1)).expect("valid viewport");
-    pixmap.fill(Color::WHITE);
+
+    // Fill viewport with body/html background color if specified, otherwise crisp white.
+    let mut root_bg = Color::WHITE;
+    for tag in ["html", "body"] {
+        if let Some(id) = tree.query_selector(tree.root, tag)
+            && let Some(st) = layout.styles.get(&id)
+            && let Some(bg) = st.background_color
+            && bg[3] > 0
+        {
+            root_bg = Color::from_rgba8(bg[0], bg[1], bg[2], bg[3]);
+        }
+    }
+    pixmap.fill(root_bg);
 
     for &id in &layout.order {
         let Some(node) = tree.nodes.get(&id) else {
@@ -33,29 +55,72 @@ pub fn render_to_pixmap(
             continue;
         };
         let style = layout.styles.get(&id).cloned().unwrap_or_default();
-        if style.display == DisplayMode::None || b.width <= 0.0 || b.height <= 0.0 {
+        if style.display == DisplayMode::None || style.opacity <= 0.01 || b.width <= 0.0 || b.height <= 0.0 {
             continue;
         }
 
         // Background fill
-        if let Some(bg) = style.background_color
-            && bg[3] > 0
-        {
-            fill_rounded_rect(&mut pixmap, b.x, b.y, b.width, b.height, style.border_radius, bg);
+        if let Some(bg) = style.background_color {
+            let bg = apply_opacity(bg, style.opacity);
+            if bg[3] > 0 {
+                fill_rounded_rect(&mut pixmap, b.x, b.y, b.width, b.height, style.border_radius, bg);
+            }
         }
 
         // Border stroke
-        if style.border_width > 0.0 && style.border_color[3] > 0 {
-            stroke_rounded_rect(
-                &mut pixmap,
-                b.x,
-                b.y,
-                b.width,
-                b.height,
-                style.border_radius,
-                style.border_width,
-                style.border_color,
-            );
+        if style.border_width > 0.0 {
+            let bc = apply_opacity(style.border_color, style.opacity);
+            if bc[3] > 0 {
+                stroke_rounded_rect(
+                    &mut pixmap,
+                    b.x,
+                    b.y,
+                    b.width,
+                    b.height,
+                    style.border_radius,
+                    style.border_width,
+                    bc,
+                );
+            }
+        }
+
+        // <progress> bar rendering
+        if node.tag == "progress" {
+            let track_bg = style.background_color.unwrap_or([226, 232, 240, 255]);
+            let r = (b.height * 0.5).max(style.border_radius);
+            fill_rounded_rect(&mut pixmap, b.x, b.y, b.width, b.height, r, track_bg);
+            let max_v = node
+                .attrs
+                .get("max")
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(100.0)
+                .max(0.001);
+            let val = node
+                .attrs
+                .get("value")
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(0.0)
+                .clamp(0.0, max_v);
+            let frac = (val / max_v).clamp(0.0, 1.0);
+            if frac > 0.01 {
+                fill_rounded_rect(
+                    &mut pixmap,
+                    b.x,
+                    b.y,
+                    (b.width * frac).max(b.height),
+                    b.height,
+                    r,
+                    [0, 168, 132, 255],
+                );
+            }
+            continue;
+        }
+
+        // Inline <svg> rendering via resvg
+        if node.tag == "svg" {
+            let svg_markup = tree.serialize_svg(id, style.color);
+            draw_inline_svg(&mut pixmap, &svg_markup, b.x, b.y, b.width, b.height);
+            continue;
         }
 
         // <img> rendering
@@ -91,37 +156,98 @@ pub fn render_to_pixmap(
             );
         }
 
+        let fg = apply_opacity(style.color, style.opacity);
+        let content_w = (b.width - style.padding[1] - style.padding[3]).max(0.0);
+
         // <input> value text
         if node.tag == "input"
             && let Some(val) = node.attrs.get("value")
         {
-            draw_text(
+            draw_aligned_text(
                 &mut pixmap,
                 val,
                 b.x + style.padding[3],
-                b.y + style.padding[0] + 2.0,
+                b.y + style.padding[0],
+                content_w,
                 style.font_size,
-                style.color,
+                fg,
+                style.text_align,
             );
         }
 
-        // Direct text children
-        let mut text_x = b.x + style.padding[3];
-        let text_y = b.y + style.padding[0] + 2.0;
+        // Direct text children — draw each at its own taffy layout box so sibling icons don't overlap.
         for &ch_id in &node.children {
             if let Some(ch) = tree.nodes.get(&ch_id)
                 && ch.kind == NodeKind::Text
             {
-                let trimmed = ch.text.trim();
-                if !trimmed.is_empty() {
-                    draw_text(&mut pixmap, trimmed, text_x, text_y, style.font_size, style.color);
-                    text_x += (trimmed.len() as f32) * (style.font_size * 0.55);
+                let clean = normalize_whitespace(&ch.text);
+                if !clean.is_empty() {
+                    let (tx, ty, tw_box) = if let Some(tb) = layout.boxes.get(&ch_id) {
+                        if node.children.len() == 1 {
+                            (tb.x, tb.y, content_w)
+                        } else {
+                            (tb.x, tb.y, tb.width)
+                        }
+                    } else {
+                        (b.x + style.padding[3], b.y + style.padding[0], content_w)
+                    };
+                    draw_aligned_text(
+                        &mut pixmap,
+                        &clean,
+                        tx,
+                        ty,
+                        tw_box,
+                        style.font_size,
+                        fg,
+                        style.text_align,
+                    );
                 }
             }
         }
     }
 
     pixmap
+}
+
+fn draw_inline_svg(dst: &mut Pixmap, svg: &str, x: f32, y: f32, w: f32, h: f32) {
+    let opt = resvg::usvg::Options::default();
+    let Ok(tree) = resvg::usvg::Tree::from_str(svg, &opt) else {
+        return;
+    };
+    let size = tree.size();
+    let sw = size.width().max(1.0);
+    let sh = size.height().max(1.0);
+    let sx = w / sw;
+    let sy = h / sh;
+    let ts = Transform::from_scale(sx, sy).post_translate(x, y);
+    resvg::render(&tree, ts, &mut dst.as_mut());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_aligned_text(
+    pixmap: &mut Pixmap,
+    text: &str,
+    x: f32,
+    y: f32,
+    box_w: f32,
+    font_size: f32,
+    rgba: [u8; 4],
+    align: TextAlign,
+) {
+    let draw_x = match align {
+        TextAlign::Left => x,
+        TextAlign::Center => {
+            let (tw, _) = measure_text(text, font_size);
+            x + ((box_w - tw) * 0.5).max(0.0)
+        }
+        TextAlign::Right => {
+            let (tw, _) = measure_text(text, font_size);
+            x + (box_w - tw).max(0.0)
+        }
+    };
+    if !draw_text_ttf(pixmap, text, draw_x, y, font_size, rgba) {
+        draw_text_bitmap(pixmap, text, draw_x, y, font_size, rgba);
+    }
 }
 
 fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
@@ -151,6 +277,7 @@ fn fill_rounded_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32
         return;
     };
     let mut paint = Paint::default();
+    paint.anti_alias = true;
     paint.set_color(Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]));
     pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
 }
@@ -170,9 +297,11 @@ fn stroke_rounded_rect(
         return;
     };
     let mut paint = Paint::default();
+    paint.anti_alias = true;
     paint.set_color(Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]));
+    // Avoid tiny-skia 0.11 hairline_aa debug_assert panic when stroke width <= 1.0 on subpixel geometry.
     let stroke = Stroke {
-        width,
+        width: width.max(1.01),
         ..Stroke::default()
     };
     pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
@@ -197,7 +326,12 @@ fn draw_rgba_scaled(
     };
     // Convert straight RGBA to premultiplied RGBA for tiny-skia
     let dst_bytes = src_pix.data_mut();
-    for (src_px, dst_px) in rgba.as_chunks::<4>().0.iter().zip(dst_bytes.as_chunks_mut::<4>().0.iter_mut()) {
+    for (src_px, dst_px) in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst_bytes.as_chunks_mut::<4>().0.iter_mut())
+    {
         let a = u16::from(src_px[3]);
         dst_px[0] = ((u16::from(src_px[0]) * a) / 255) as u8;
         dst_px[1] = ((u16::from(src_px[1]) * a) / 255) as u8;
@@ -210,12 +344,13 @@ fn draw_rgba_scaled(
     dst.draw_pixmap(0, 0, src_pix.as_ref(), &PixmapPaint::default(), ts, None);
 }
 
-/// Crisp 5x7 bitmap glyph renderer for reliable headless & windowed text output.
-fn draw_text(pixmap: &mut Pixmap, text: &str, x: f32, y: f32, font_size: f32, rgba: [u8; 4]) {
-    let scale = (font_size / 8.0).max(1.0);
+/// Fallback crisp 5x7 bitmap glyph renderer when no system TrueType font is found.
+fn draw_text_bitmap(pixmap: &mut Pixmap, text: &str, x: f32, y: f32, font_size: f32, rgba: [u8; 4]) {
+    let scale = (font_size / 8.0).round().max(1.0);
     let mut paint = Paint::default();
     paint.set_color(Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]));
-    let mut cx = x;
+    let mut cx = x.round();
+    let py = y.round();
     for ch in text.chars() {
         if ch == ' ' {
             cx += 6.0 * scale;
@@ -227,7 +362,7 @@ fn draw_text(pixmap: &mut Pixmap, text: &str, x: f32, y: f32, font_size: f32, rg
                 if (bits >> (4 - col)) & 1 == 1
                     && let Some(rect) = Rect::from_xywh(
                         cx + (col as f32) * scale,
-                        y + (row as f32) * scale,
+                        py + (row as f32) * scale,
                         scale,
                         scale,
                     )

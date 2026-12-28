@@ -8,12 +8,13 @@ pub mod layout;
 pub mod media;
 pub mod raster;
 pub mod style;
+pub mod text;
 pub mod window;
 
 use std::collections::HashMap;
 
 use dom::{DomTree, NodeId, parse_html_into};
-use layout::{LayoutResult, compute_layout};
+use layout::LayoutResult;
 use media::{Canvas2d, DecodedImage, decode_image};
 use raster::render_to_pixmap;
 
@@ -28,6 +29,8 @@ pub struct Document {
     pub head_id: NodeId,
     pub images: HashMap<String, DecodedImage>,
     pub canvases: HashMap<NodeId, Canvas2d>,
+    pub extra_css: Vec<String>,
+    cached_rules: Option<Vec<style::CssRule>>,
     pub last_layout: Option<LayoutResult>,
 }
 
@@ -56,27 +59,47 @@ impl Document {
             head_id: head,
             images: HashMap::new(),
             canvases: HashMap::new(),
+            extra_css: Vec::new(),
+            cached_rules: None,
             last_layout: None,
+        }
+    }
+
+    /// Append an external stylesheet string loaded from VirtualFs or network.
+    pub fn add_stylesheet(&mut self, css: &str) {
+        if !css.trim().is_empty() {
+            self.extra_css.push(css.to_string());
+            self.cached_rules = None;
         }
     }
 
     /// Load an `index.html` document string into the DOM tree.
     pub fn load_html(&mut self, html: &str) {
         self.tree = DomTree::new();
+        self.extra_css.clear();
+        self.cached_rules = None;
         let root = self.tree.root;
         parse_html_into(&mut self.tree, root, html);
         if let Some(b) = self.tree.query_selector(self.tree.root, "body") {
             self.body_id = b;
         } else {
             let b = self.tree.create_element("body");
-            self.tree.append_child(self.tree.root, b);
+            let parent = self
+                .tree
+                .query_selector(self.tree.root, "html")
+                .unwrap_or(self.tree.root);
+            self.tree.append_child(parent, b);
             self.body_id = b;
         }
         if let Some(h) = self.tree.query_selector(self.tree.root, "head") {
             self.head_id = h;
         } else {
             let h = self.tree.create_element("head");
-            self.tree.append_child(self.tree.root, h);
+            let parent = self
+                .tree
+                .query_selector(self.tree.root, "html")
+                .unwrap_or(self.tree.root);
+            self.tree.append_child(parent, h);
             self.head_id = h;
         }
         if let Some(t) = self.tree.query_selector(self.tree.root, "title") {
@@ -94,10 +117,20 @@ impl Document {
         Ok(())
     }
 
+    fn ensure_rules(&mut self) -> &[style::CssRule] {
+        if self.cached_rules.is_none() {
+            self.cached_rules = Some(self.tree.collect_style_rules_with_extra(&self.extra_css));
+        }
+        self.cached_rules.as_deref().unwrap()
+    }
+
     /// Recompute layout for the current viewport and return the `LayoutResult`.
     pub fn layout(&mut self) -> &LayoutResult {
-        let res = compute_layout(
+        self.ensure_rules();
+        let rules = self.cached_rules.as_deref().unwrap();
+        let res = layout::compute_layout_with_rules(
             &self.tree,
+            rules,
             self.viewport_width as f32,
             self.viewport_height as f32,
         );
@@ -107,8 +140,11 @@ impl Document {
 
     /// Render the current DOM + layout to an RGBA8 pixel buffer (`width * height * 4`).
     pub fn render_rgba(&mut self) -> Vec<u8> {
-        let layout = compute_layout(
+        self.ensure_rules();
+        let rules = self.cached_rules.as_deref().unwrap();
+        let layout = layout::compute_layout_with_rules(
             &self.tree,
+            rules,
             self.viewport_width as f32,
             self.viewport_height as f32,
         );
@@ -122,6 +158,19 @@ impl Document {
         );
         self.last_layout = Some(layout);
         pix.take()
+    }
+
+    /// Render the current viewport and save it as a PNG file.
+    pub fn save_png(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let rgba = self.render_rgba();
+        image::save_buffer(
+            path,
+            &rgba,
+            self.viewport_width,
+            self.viewport_height,
+            image::ColorType::Rgba8,
+        )
+        .map_err(|e| format!("failed to save PNG {}: {e}", path.display()))
     }
 
     /// Hit-test `(x, y)` against the latest layout.
@@ -157,7 +206,7 @@ mod tests {
         assert_eq!(layout_box.width, 100.0);
         assert_eq!(layout_box.height, 50.0);
         assert_eq!(doc.hit_test(5.0, 5.0), Some(span_id));
-        assert_eq!(doc.hit_test(50.0, 40.0), Some(span_id));
+        assert_eq!(doc.hit_test(50.0, 40.0), Some(box_id));
         let px_idx = (10 * 320 + 50) * 4;
         assert_eq!(&rgba[px_idx..px_idx + 4], &[37, 99, 235, 255]);
     }

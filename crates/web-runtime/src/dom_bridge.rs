@@ -399,6 +399,7 @@ pub fn register(
 const DOM_JS: &str = r##"
 (function (global) {
   global.window = global;
+  global.self = global;
 
   class Event {
     type;

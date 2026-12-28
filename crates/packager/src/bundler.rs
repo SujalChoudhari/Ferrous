@@ -94,26 +94,76 @@ fn ingest_live_site(site_url: &str, scratch_dir: &Path) -> Result<DiscoveredBund
     let index_disk = ingest_dir.join("index.html");
     fs::write(&index_disk, html.as_bytes()).map_err(|e| format!("write index.html: {e}"))?;
 
-    let mut assets = vec![("/index.html".to_string(), index_disk)];
-    let entries = parse_html_scripts(&html);
+    let mut html_rewritten = html.clone();
+    let mut assets = Vec::new();
+    // Ingest external <link rel="stylesheet" href="..."> assets
+    for (s_idx, css_href) in parse_html_stylesheets(&html).into_iter().enumerate() {
+        let full_css_url = if css_href.starts_with("//") {
+            parsed.join(&css_href)
+        } else if css_href.starts_with("http://") || css_href.starts_with("https://") {
+            url::Url::parse(&css_href)
+        } else {
+            parsed.join(css_href.trim_start_matches('/'))
+        };
+        if let Ok(css_url) = full_css_url
+            && let Ok(resp) = client.get(css_url).send().and_then(|r| r.error_for_status())
+            && let Ok(css_bytes) = resp.bytes()
+        {
+            let local_vpath = format!("/__ext/style_{s_idx}.css");
+            let disk_path = ingest_dir.join(local_vpath.trim_start_matches('/'));
+            if let Some(parent) = disk_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::write(&disk_path, &css_bytes).is_ok() {
+                html_rewritten = html_rewritten.replace(&css_href, &local_vpath);
+                assets.push((local_vpath, disk_path));
+            }
+        }
+    }
+    fs::write(&index_disk, html_rewritten.as_bytes())
+        .map_err(|e| format!("write index.html: {e}"))?;
+    assets.insert(0, ("/index.html".to_string(), index_disk));
+    let mut entries = parse_html_scripts(&html);
 
-    for entry in &entries {
+    for (idx, entry) in entries.iter_mut().enumerate() {
         if let EntryScript::External { path, .. } = entry {
-            let full_url = parsed
-                .join(path.trim_start_matches('/'))
-                .map_err(|e| format!("bad script url {path}: {e}"))?;
+            let is_remote = path.starts_with("http://")
+                || path.starts_with("https://")
+                || path.starts_with("//");
+            let full_url = if path.starts_with("//") {
+                parsed
+                    .join(path)
+                    .map_err(|e| format!("bad script url {path}: {e}"))?
+            } else if is_remote {
+                url::Url::parse(path).map_err(|e| format!("bad script url {path}: {e}"))?
+            } else {
+                parsed
+                    .join(path.trim_start_matches('/'))
+                    .map_err(|e| format!("bad script url {path}: {e}"))?
+            };
             let bytes = client
                 .get(full_url.clone())
                 .send()
                 .and_then(|r| r.error_for_status())
                 .and_then(|r| r.bytes())
                 .map_err(|e| format!("failed to fetch {full_url}: {e}"))?;
-            let disk_path = ingest_dir.join(path.trim_start_matches('/'));
+            let local_vpath = if is_remote {
+                format!("/__ext/script_{idx}.js")
+            } else {
+                let clean = path.split(['?', '#']).next().unwrap_or(path);
+                if clean.starts_with('/') {
+                    clean.to_string()
+                } else {
+                    format!("/{clean}")
+                }
+            };
+            let disk_path = ingest_dir.join(local_vpath.trim_start_matches('/'));
             if let Some(parent) = disk_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            fs::write(&disk_path, &bytes).map_err(|e| format!("write {path}: {e}"))?;
-            assets.push((path.clone(), disk_path));
+            fs::write(&disk_path, &bytes).map_err(|e| format!("write {local_vpath}: {e}"))?;
+            assets.push((local_vpath.clone(), disk_path));
+            *path = local_vpath;
         }
     }
 
@@ -153,6 +203,29 @@ fn collect_files(
     Ok(())
 }
 
+fn parse_html_stylesheets(html: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0;
+    while let Some(rel_start) = lower[pos..].find("<link") {
+        let tag_start = pos + rel_start;
+        let Some(rel_gt) = lower[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + rel_gt;
+        let open_tag = &html[tag_start..=tag_end];
+        if extract_attr(open_tag, "rel")
+            .is_some_and(|r| r.to_ascii_lowercase().contains("stylesheet"))
+            && let Some(href) = extract_attr(open_tag, "href")
+            && !href.trim().starts_with("data:")
+        {
+            out.push(href.trim().to_string());
+        }
+        pos = tag_end + 1;
+    }
+    out
+}
+
 /// Parse `<script ...>` tags from HTML in document order.
 pub fn parse_html_scripts(html: &str) -> Vec<EntryScript> {
     let mut entries = Vec::new();
@@ -166,32 +239,56 @@ pub fn parse_html_scripts(html: &str) -> Vec<EntryScript> {
         };
         let tag_end = tag_start + rel_gt;
         let open_tag = &html[tag_start..=tag_end];
-        let is_module = extract_attr(open_tag, "type")
-            .is_some_and(|v| v.eq_ignore_ascii_case("module"));
+        let type_attr = extract_attr(open_tag, "type")
+            .map(|v| v.split(';').next().unwrap_or(&v).trim().to_ascii_lowercase());
+        let is_module = type_attr.as_deref() == Some("module");
+        let is_js = match type_attr.as_deref() {
+            None | Some("") | Some("module") | Some("text/javascript")
+            | Some("application/javascript") | Some("application/x-javascript") => true,
+            Some(_) => false,
+        };
         let src = extract_attr(open_tag, "src");
 
         if let Some(rel_close) = lower[tag_end + 1..].find("</script>") {
             let close_start = tag_end + 1 + rel_close;
             let inner = html[tag_end + 1..close_start].trim();
-            if let Some(src_val) = src {
-                let norm = normalize_html_src(&src_val);
-                entries.push(EntryScript::External {
-                    path: norm,
-                    is_module,
-                });
-            } else if !inner.is_empty() {
-                entries.push(EntryScript::Inline {
-                    code: inner.to_string(),
-                    is_module,
-                });
+            if is_js {
+                if let Some(src_val) = src {
+                    if let Some(inline_code) = decode_data_script_url(&src_val) {
+                        entries.push(EntryScript::Inline {
+                            code: inline_code,
+                            is_module,
+                        });
+                    } else {
+                        let norm = normalize_html_src(&src_val);
+                        entries.push(EntryScript::External {
+                            path: norm,
+                            is_module,
+                        });
+                    }
+                } else if !inner.is_empty() {
+                    entries.push(EntryScript::Inline {
+                        code: inner.to_string(),
+                        is_module,
+                    });
+                }
             }
             pos = close_start + "</script>".len();
         } else {
-            if let Some(src_val) = src {
-                entries.push(EntryScript::External {
-                    path: normalize_html_src(&src_val),
-                    is_module,
-                });
+            if is_js
+                && let Some(src_val) = src
+            {
+                if let Some(inline_code) = decode_data_script_url(&src_val) {
+                    entries.push(EntryScript::Inline {
+                        code: inline_code,
+                        is_module,
+                    });
+                } else {
+                    entries.push(EntryScript::External {
+                        path: normalize_html_src(&src_val),
+                        is_module,
+                    });
+                }
             }
             pos = tag_end + 1;
         }
@@ -200,8 +297,31 @@ pub fn parse_html_scripts(html: &str) -> Vec<EntryScript> {
     entries
 }
 
+fn decode_data_script_url(src: &str) -> Option<String> {
+    let trimmed = src.trim();
+    let rest = trimmed.strip_prefix("data:")?;
+    let (meta, body) = rest.split_once(',')?;
+    if meta.to_ascii_lowercase().contains(";base64") {
+        use base64::Engine as _;
+        let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(compact)
+            .ok()?;
+        String::from_utf8(bytes).ok()
+    } else {
+        Some(body.to_string())
+    }
+}
+
 fn normalize_html_src(src: &str) -> String {
-    let clean = src.split(['?', '#']).next().unwrap_or(src).trim();
+    let trimmed = src.trim();
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("//")
+    {
+        return trimmed.to_string();
+    }
+    let clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed).trim();
     if let Some(rest) = clean.strip_prefix("./") {
         format!("/{rest}")
     } else if clean.starts_with('/') {
@@ -371,7 +491,12 @@ fn run_entry(runtime: &mut WebRuntime, source: &str, path: &Path, is_module: boo
 }}
 
 fn main() -> ExitCode {{
-    let headless = std::env::args().any(|a| a == "--headless") || !has_display();
+    let args: Vec<String> = std::env::args().collect();
+    let screenshot_path = args
+        .windows(2)
+        .find(|w| w[0] == "--screenshot")
+        .map(|w| w[1].clone());
+    let headless = args.iter().any(|a| a == "--headless") || screenshot_path.is_some() || !has_display();
     let vfs = VirtualFs::from_static(&[
 {assets_code}    ]);
     let storage_dir = default_storage_dir();
@@ -390,6 +515,13 @@ fn main() -> ExitCode {{
     }}
 
 {entries_code}
+    if let Some(ref png_path) = screenshot_path {{
+        if let Err(err) = runtime.document().0.borrow_mut().save_png(Path::new(png_path)) {{
+            eprintln!("ferrous-app: screenshot error: {{err}}");
+            return ExitCode::FAILURE;
+        }}
+        return ExitCode::SUCCESS;
+    }}
     if !headless {{
         let title = runtime.document().0.borrow().title.clone();
         if let Err(err) = run_window_loop(title, 1024, 768, FerrousWindowHost {{ runtime }}) {{
@@ -406,6 +538,22 @@ fn main() -> ExitCode {{
         .map_err(|e| format!("mkdir src: {e}"))?;
     fs::write(temp.path().join("src/main.rs"), main_rs)
         .map_err(|e| format!("write main.rs: {e}"))?;
+
+    // Windows defaults to a 1 MB main-thread stack; Boa/FerricJS needs >= 8 MB (especially in debug builds).
+    let build_rs = r#"fn main() {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_os == "windows" {
+        if target_env == "msvc" {
+            println!("cargo:rustc-link-arg-bins=/STACK:16777216");
+        } else {
+            println!("cargo:rustc-link-arg-bins=-Wl,--stack,16777216");
+        }
+    }
+}
+"#;
+    fs::write(temp.path().join("build.rs"), build_rs)
+        .map_err(|e| format!("write build.rs: {e}"))?;
 
     // Reuse workspace target directory and lockfile if available so builds are fast & offline-friendly
     let workspace_root = web_runtime_dir
@@ -437,8 +585,9 @@ fn main() -> ExitCode {{
     }
 
     let profile = if release { "release" } else { "debug" };
-    let bin_name = format!("ferrous-app{}", std::env::consts::EXE_SUFFIX);
-    let built_bin = target_dir.join(profile).join(bin_name);
+    let built_bin = target_dir
+        .join(profile)
+        .join(format!("ferrous-app{}", std::env::consts::EXE_SUFFIX));
     if let Some(parent) = output.parent()
         && !parent.as_os_str().is_empty()
     {

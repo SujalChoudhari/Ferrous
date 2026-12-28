@@ -117,9 +117,54 @@ impl WebRuntime {
         self.doc.clone()
     }
 
-    /// Load an HTML document string into the runtime's `Document`.
+    /// Load an HTML document string into the runtime's `Document`, and hydrate
+    /// initial `<link rel="stylesheet">` and `<img src="...">` assets from `VirtualFs`.
     pub fn load_html(&mut self, html: &str) {
-        self.doc.0.borrow_mut().load_html(html);
+        let mut doc = self.doc.0.borrow_mut();
+        doc.load_html(html);
+        if let Some(vfs) = &self.vfs {
+            // Load <link rel="stylesheet" href="..."> from VirtualFs
+            let link_ids = doc.tree.query_selector_all(doc.tree.root, "link");
+            let mut css_paths = Vec::new();
+            for id in link_ids {
+                if let Some(n) = doc.tree.nodes.get(&id)
+                    && n.attrs
+                        .get("rel")
+                        .is_some_and(|r| r.to_ascii_lowercase().contains("stylesheet"))
+                    && let Some(href) = n.attrs.get("href")
+                {
+                    css_paths.push(href.clone());
+                }
+            }
+            for href in css_paths {
+                let norm = href.split(['?', '#']).next().unwrap_or(&href).trim();
+                let key = if norm.starts_with('/') {
+                    norm.to_string()
+                } else if let Some(rest) = norm.strip_prefix("./") {
+                    format!("/{rest}")
+                } else {
+                    format!("/{norm}")
+                };
+                if let Some(bytes) = vfs.get(&key)
+                    && let Ok(css) = String::from_utf8(bytes)
+                {
+                    doc.add_stylesheet(&css);
+                }
+            }
+            // Decode initial <img src="..."> from VirtualFs
+            let img_ids = doc.tree.query_selector_all(doc.tree.root, "img");
+            let mut img_srcs = Vec::new();
+            for id in img_ids {
+                if let Some(src) = doc.tree.get_attribute(id, "src") {
+                    img_srcs.push(src);
+                }
+            }
+            for src in img_srcs {
+                if let Some(bytes) = vfs.get(&src) {
+                    let _ = doc.register_image(&src, &bytes);
+                }
+            }
+        }
     }
 
     /// Render the current DOM + layout to an RGBA8 framebuffer (`width * height * 4`).

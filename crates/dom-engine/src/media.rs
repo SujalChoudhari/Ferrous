@@ -108,6 +108,7 @@ impl Canvas2d {
             return;
         };
         let mut paint = Paint::default();
+        paint.anti_alias = true;
         paint.set_color(Color::from_rgba8(
             self.stroke_color[0],
             self.stroke_color[1],
@@ -115,7 +116,7 @@ impl Canvas2d {
             self.stroke_color[3],
         ));
         let stroke = Stroke {
-            width: self.line_width,
+            width: self.line_width.max(1.01),
             ..Stroke::default()
         };
         self.pixmap
@@ -180,6 +181,7 @@ impl Canvas2d {
             return;
         };
         let mut paint = Paint::default();
+        paint.anti_alias = true;
         paint.set_color(Color::from_rgba8(
             self.stroke_color[0],
             self.stroke_color[1],
@@ -187,7 +189,7 @@ impl Canvas2d {
             self.stroke_color[3],
         ));
         let stroke = Stroke {
-            width: self.line_width,
+            width: self.line_width.max(1.01),
             ..Stroke::default()
         };
         self.pixmap

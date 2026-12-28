@@ -1,16 +1,16 @@
 //! Native OS windowing (`winit` + `softbuffer`) with headless display detection.
 
-use std::{num::NonZeroU32, rc::Rc};
+use std::{num::NonZeroU32, rc::Rc, time::{Duration, Instant}};
 
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
     event::{ElementState, MouseButton, WindowEvent},
-    event_loop::{ActiveEventLoop, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::{Window, WindowAttributes, WindowId},
 };
 
-/// Returns `true` if a graphical display server is available.
+/// Returns `true` if a graphical display server (X11/Wayland) or native desktop session is available.
 pub fn has_display() -> bool {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
@@ -103,6 +103,13 @@ impl<H: WindowHost> ApplicationHandler for App<H> {
             }
             _ => {}
         }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.host.on_tick();
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(250),
+        ));
     }
 }
 

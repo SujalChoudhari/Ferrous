@@ -3,7 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::style::{
-    ComputedStyle, CssRule, DisplayMode, apply_declarations, parse_declarations, parse_stylesheet,
+    ComputedStyle, CssRule, DisplayMode, apply_declarations_with_viewport, parse_declarations,
+    parse_stylesheet,
 };
 
 pub type NodeId = u64;
@@ -302,6 +303,12 @@ impl DomTree {
         if sel == "*" {
             return true;
         }
+        if sel == ":root" {
+            return node.tag == "html";
+        }
+        if sel == ">" {
+            return true;
+        }
         // Support tag#id.class1.class2
         let mut rest = sel;
         let mut tag_part = None;
@@ -351,7 +358,15 @@ impl DomTree {
 
     /// Collect all CSS rules from `<style>` elements in the document.
     pub fn collect_style_rules(&self) -> Vec<CssRule> {
+        self.collect_style_rules_with_extra(&[])
+    }
+
+    /// Collect external stylesheets followed by inline `<style>` elements in document order.
+    pub fn collect_style_rules_with_extra(&self, extra_css: &[String]) -> Vec<CssRule> {
         let mut rules = Vec::new();
+        for css in extra_css {
+            rules.extend(parse_stylesheet(css));
+        }
         self.walk_elements(self.root, &mut |id| {
             if let Some(n) = self.nodes.get(&id)
                 && n.tag == "style"
@@ -365,13 +380,25 @@ impl DomTree {
 
     /// Compute `ComputedStyle` for an element given stylesheet rules.
     pub fn compute_style(&self, id: NodeId, rules: &[CssRule]) -> ComputedStyle {
-        let mut style = ComputedStyle::default();
+        self.compute_style_inherited(id, rules, &ComputedStyle::default(), 1024.0, 768.0)
+    }
+
+    /// Compute `ComputedStyle` inheriting `color`, `font_size`, `text_align`, and CSS custom props.
+    pub fn compute_style_inherited(
+        &self,
+        id: NodeId,
+        rules: &[CssRule],
+        parent: &ComputedStyle,
+        vw: f32,
+        vh: f32,
+    ) -> ComputedStyle {
+        let mut style = ComputedStyle::inherit_from(parent);
         let Some(node) = self.nodes.get(&id) else {
             return style;
         };
         if matches!(
             node.tag.as_str(),
-            "head" | "script" | "style" | "meta" | "link" | "title"
+            "head" | "script" | "style" | "meta" | "link" | "title" | "noscript" | "template"
         ) {
             style.display = DisplayMode::None;
             return style;
@@ -388,11 +415,23 @@ impl DomTree {
             style.border_width = 1.0;
             style.border_color = [161, 161, 170, 255];
             style.border_radius = 4.0;
+        } else if node.tag == "h1" {
+            style.font_size = 28.0;
+            style.margin = [8.0, 0.0, 8.0, 0.0];
+        } else if node.tag == "h2" {
+            style.font_size = 22.0;
+            style.margin = [6.0, 0.0, 6.0, 0.0];
+        } else if node.tag == "h3" {
+            style.font_size = 18.0;
+            style.margin = [4.0, 0.0, 4.0, 0.0];
+        } else if node.tag == "span" || node.tag == "a" || node.tag == "strong" || node.tag == "em"
+        {
+            style.display = DisplayMode::Inline;
         }
 
         for rule in rules {
             if self.matches_selector(id, &rule.selector) {
-                apply_declarations(&rule.declarations, &mut style);
+                apply_declarations_with_viewport(&rule.declarations, &mut style, vw, vh);
             }
         }
         let inline: Vec<(String, String)> = node
@@ -400,8 +439,88 @@ impl DomTree {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        apply_declarations(&inline, &mut style);
+        apply_declarations_with_viewport(&inline, &mut style, vw, vh);
         style
+    }
+
+    /// Serialize an element subtree (e.g. inline `<svg>`) back into valid XML/SVG markup.
+    pub fn serialize_svg(&self, id: NodeId, fallback_color: [u8; 4]) -> String {
+        fn escape_attr(s: &str) -> String {
+            s.replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        }
+        fn restore_svg_attr(k: &str) -> &str {
+            match k {
+                "viewbox" => "viewBox",
+                "preserveaspectratio" => "preserveAspectRatio",
+                "strokewidth" => "stroke-width",
+                "strokelinecap" => "stroke-linecap",
+                "strokelinejoin" => "stroke-linejoin",
+                "fillrule" => "fill-rule",
+                "cliprule" => "clip-rule",
+                "clippath" => "clip-path",
+                "gradientunits" => "gradientUnits",
+                "gradienttransform" => "gradientTransform",
+                "spreadmethod" => "spreadMethod",
+                "stopcolor" => "stop-color",
+                "stopopacity" => "stop-opacity",
+                "xlink:href" => "href",
+                _ => k,
+            }
+        }
+        fn write_node(tree: &DomTree, nid: NodeId, is_root: bool, color_hex: &str, out: &mut String) {
+            let Some(n) = tree.nodes.get(&nid) else {
+                return;
+            };
+            if n.kind == NodeKind::Text {
+                out.push_str(&escape_attr(&n.text));
+                return;
+            }
+            if n.kind != NodeKind::Element {
+                return;
+            }
+            out.push('<');
+            out.push_str(&n.tag);
+            if is_root && !n.attrs.contains_key("xmlns") {
+                out.push_str(r#" xmlns="http://www.w3.org/2000/svg""#);
+            }
+            for (k, v) in &n.attrs {
+                if k == "aria-hidden" || k == "class" || k == "id" {
+                    continue;
+                }
+                let attr_name = restore_svg_attr(k);
+                let attr_val = if v == "currentColor" {
+                    color_hex
+                } else {
+                    v.as_str()
+                };
+                out.push(' ');
+                out.push_str(attr_name);
+                out.push_str("=\"");
+                out.push_str(&escape_attr(attr_val));
+                out.push('"');
+            }
+            if n.children.is_empty() {
+                out.push_str("/>");
+            } else {
+                out.push('>');
+                for &ch in &n.children {
+                    write_node(tree, ch, false, color_hex, out);
+                }
+                out.push_str("</");
+                out.push_str(&n.tag);
+                out.push('>');
+            }
+        }
+        let color_hex = format!(
+            "#{:02x}{:02x}{:02x}",
+            fallback_color[0], fallback_color[1], fallback_color[2]
+        );
+        let mut out = String::new();
+        write_node(self, id, true, &color_hex, &mut out);
+        out
     }
 
     pub fn collect_subtree_ids(&self, id: NodeId, out: &mut HashSet<NodeId>) {
@@ -477,6 +596,24 @@ pub fn parse_html_into(tree: &mut DomTree, parent: NodeId, html: &str) {
                 continue;
             }
             let attr_str = parts.next().unwrap_or("");
+            // HTML5 implicit </head><body> when encountering body-level content inside <head>.
+            if matches!(
+                tag_name.as_str(),
+                "div" | "span" | "p" | "main" | "section" | "article" | "header" | "footer"
+                    | "nav" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "img" | "svg"
+                    | "canvas" | "button" | "form" | "input" | "progress" | "table" | "ul" | "ol"
+            ) && stack
+                .last()
+                .and_then(|id| tree.nodes.get(id))
+                .is_some_and(|n| n.tag == "head")
+            {
+                stack.pop();
+                let body_id = tree.create_element("body");
+                if let Some(&cur) = stack.last() {
+                    tree.append_child(cur, body_id);
+                }
+                stack.push(body_id);
+            }
             let eid = tree.create_element(&tag_name);
             for (k, v) in parse_html_attrs(attr_str) {
                 tree.set_attribute(eid, &k, &v);
