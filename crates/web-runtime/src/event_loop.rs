@@ -208,7 +208,7 @@ impl JobExecutor for TokioJobExecutor {
 
     fn run_jobs(self: Rc<Self>, context: &mut Context) -> JsResult<()> {
         let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
+            .enable_all()
             .build()
             .expect("failed to build tokio current_thread runtime");
         let local = LocalSet::new();

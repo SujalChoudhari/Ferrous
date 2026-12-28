@@ -13,3 +13,4 @@ boa_engine = "=0.22.0"
 clap = { version = "4", features = ["derive"] }
 ferrous-dom-engine = { path = "../dom-engine" }
 ferrous-web-runtime = { path = "../web-runtime" }
+tempfile = "3"

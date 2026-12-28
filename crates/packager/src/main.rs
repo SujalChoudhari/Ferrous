@@ -1,3 +1,5 @@
+mod bundler;
+
 use std::{fs, path::PathBuf, process::ExitCode};
 
 use boa_engine::{JsError, builtins::promise::PromiseState};
@@ -28,6 +30,17 @@ enum Command {
         /// Force ES module evaluation
         #[arg(long)]
         module: bool,
+    },
+    /// Bundle a web app directory (dist/) into a standalone native executable
+    Build {
+        /// Path to the web bundle directory (containing index.html and assets)
+        dir: PathBuf,
+        /// Output executable path
+        #[arg(short = 'o', long = "output", default_value = "ferrous-app")]
+        output: PathBuf,
+        /// Build in debug mode (faster compile) instead of release
+        #[arg(long)]
+        debug: bool,
     },
 }
 
@@ -60,7 +73,10 @@ fn main() -> ExitCode {
             let mut runtime = match WebRuntime::new() {
                 Ok(rt) => rt,
                 Err(err) => {
-                    eprintln!("ferrous: failed to initialize runtime: {}", format_js_error(&err));
+                    eprintln!(
+                        "ferrous: failed to initialize runtime: {}",
+                        format_js_error(&err)
+                    );
                     return ExitCode::FAILURE;
                 }
             };
@@ -70,11 +86,16 @@ fn main() -> ExitCode {
                     Ok(PromiseState::Fulfilled(_)) => ExitCode::SUCCESS,
                     Ok(PromiseState::Rejected(reason)) => {
                         let err = JsError::from_opaque(reason);
-                        eprintln!("ferrous: unhandled module rejection: {}", format_js_error(&err));
+                        eprintln!(
+                            "ferrous: unhandled module rejection: {}",
+                            format_js_error(&err)
+                        );
                         ExitCode::FAILURE
                     }
                     Ok(PromiseState::Pending) => {
-                        eprintln!("ferrous: module evaluation remained pending after event loop drained");
+                        eprintln!(
+                            "ferrous: module evaluation remained pending after event loop drained"
+                        );
                         ExitCode::FAILURE
                     }
                     Err(err) => {
@@ -96,6 +117,14 @@ fn main() -> ExitCode {
                     }
                 }
             }
+        }
+        Command::Build { dir, output, debug } => {
+            if let Err(err) = bundler::build_bundle(&dir, &output, !debug) {
+                eprintln!("ferrous build: {err}");
+                return ExitCode::FAILURE;
+            }
+            println!("Built standalone binary: {}", output.display());
+            ExitCode::SUCCESS
         }
     }
 }

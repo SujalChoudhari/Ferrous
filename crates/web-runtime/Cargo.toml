@@ -5,9 +5,24 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.23"
 boa_engine = "=0.22.0"
+boa_gc = "=0.22.0"
 boa_runtime = { version = "=0.22.0", default-features = false, features = ["url"] }
 boa_wintertc = { version = "=0.22.0", features = ["url"] }
 ferricjs = { path = "../../vendor/ferricjs", default-features = false }
 futures-util = "0.3"
-tokio = { version = "1", features = ["rt", "time", "macros"] }
+redb = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time", "macros", "net", "sync"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+url = "2"
+wasmi = "0.40"
+
+[dev-dependencies]
+rcgen = "0.13"
+tempfile = "3"
+tokio-rustls = "0.26"

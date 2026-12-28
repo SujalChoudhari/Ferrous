@@ -3,18 +3,26 @@
 //! Hosts the FerricJS ECMAScript engine on a Tokio async event loop and registers
 //! WinterTC (TC55) / Web Platform globals (`setTimeout`, `setInterval`, `queueMicrotask`,
 //! `performance.now`, `console`, `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`,
-//! `atob`, `btoa`, `AbortController`, `structuredClone`).
+//! `atob`, `btoa`, `AbortController`, `structuredClone`, `fetch`, `WebSocket`, `crypto`,
+//! `localStorage`, `sessionStorage`, `indexedDB`, `WebAssembly`).
 
 pub mod abort;
+pub mod crypto;
 pub mod event_loop;
+pub mod fetch;
 pub mod performance;
+pub mod storage;
 pub mod url_search_params;
+pub mod virtual_fs;
+pub mod wasm;
+pub mod websocket;
 
 use std::{path::Path, rc::Rc};
 
 use boa_engine::{JsError, JsResult, JsValue, builtins::promise::PromiseState};
 use event_loop::{TokioJobExecutor, WebHostHooks};
 use ferricjs::{Context, evaluate_module, evaluate_script, host::HostModuleLoader, run_jobs};
+use virtual_fs::{VirtualFs, VirtualModuleLoader};
 
 /// Isolated web-host JavaScript runtime backed by FerricJS and Tokio.
 pub struct WebRuntime {
@@ -22,22 +30,33 @@ pub struct WebRuntime {
     hooks: Rc<WebHostHooks>,
     #[allow(dead_code)]
     executor: Rc<TokioJobExecutor>,
+    vfs: Option<VirtualFs>,
 }
 
 impl WebRuntime {
-    /// Create a new web runtime with an empty host module loader
-    /// (standalone OS/CLI modules such as `ferric:fs` are excluded),
-    /// Tokio-backed async job executor, and core Web globals.
+    /// Create a new web runtime with default persistent storage and no virtual filesystem.
     pub fn new() -> JsResult<Self> {
-        let loader = Rc::new(HostModuleLoader::default());
+        let storage_dir = storage::default_storage_dir();
+        Self::with_options(None, storage_dir.as_deref())
+    }
+
+    /// Create a new web runtime with an optional `VirtualFs` (for bundled web apps)
+    /// and an optional persistent `storage_dir` (for `localStorage` and `indexedDB`).
+    pub fn with_options(vfs: Option<VirtualFs>, storage_dir: Option<&Path>) -> JsResult<Self> {
         let executor = Rc::new(TokioJobExecutor::new());
         let hooks = Rc::new(WebHostHooks::default());
 
-        let mut context = Context::builder()
-            .module_loader(loader)
+        let mut builder = Context::builder()
             .job_executor(executor.clone())
-            .host_hooks(hooks.clone())
-            .build()?;
+            .host_hooks(hooks.clone());
+
+        builder = if let Some(ref v) = vfs {
+            builder.module_loader(Rc::new(VirtualModuleLoader::new(v.clone())))
+        } else {
+            builder.module_loader(Rc::new(HostModuleLoader::default()))
+        };
+
+        let mut context = builder.build()?;
 
         boa_wintertc::register(None, &mut context)?;
         boa_runtime::register_extensions(
@@ -51,12 +70,23 @@ impl WebRuntime {
         performance::register(&mut context)?;
         url_search_params::register(&mut context)?;
         abort::register(&mut context)?;
+        crypto::register(&mut context)?;
+        storage::register(&mut context, storage_dir)?;
+        fetch::register(&mut context, vfs.clone())?;
+        websocket::register(&mut context)?;
+        wasm::register(&mut context)?;
 
         Ok(Self {
             context,
             hooks,
             executor,
+            vfs,
         })
+    }
+
+    /// Access the virtual filesystem, if configured.
+    pub fn virtual_fs(&self) -> Option<&VirtualFs> {
+        self.vfs.as_ref()
     }
 
     /// Evaluate a classic script inside the web host context and drive the event loop
@@ -101,14 +131,12 @@ mod tests {
 
     #[test]
     fn evaluates_basic_script_and_rejects_standalone_host_modules() {
-        let mut rt = WebRuntime::new().expect("web runtime initializes");
+        let mut rt = WebRuntime::with_options(None, None).expect("web runtime initializes");
         let val = rt
             .eval_script("21 * 2", Path::new("/index.js"))
             .expect("script evaluates");
         assert_eq!(val.as_number(), Some(42.0));
 
-        // Module imports of standalone `ferric:fs` must reject cleanly;
-        // catching the rejection in JS prevents an unhandled-rejection error.
         rt.eval_script(
             r#"
             var rejected = false;
