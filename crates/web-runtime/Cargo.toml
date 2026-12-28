@@ -11,6 +11,7 @@ boa_gc = "=0.22.0"
 boa_runtime = { version = "=0.22.0", default-features = false, features = ["url"] }
 boa_wintertc = { version = "=0.22.0", features = ["url"] }
 ferricjs = { path = "../../vendor/ferricjs", default-features = false }
+ferrous-dom-engine = { path = "../dom-engine" }
 futures-util = "0.3"
 redb = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }

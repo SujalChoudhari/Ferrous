@@ -5,6 +5,7 @@ use std::{
     collections::HashMap,
     path::{Component, Path, PathBuf},
     rc::Rc,
+    sync::{Arc, RwLock},
 };
 
 use boa_engine::{
@@ -15,7 +16,7 @@ use boa_engine::{
 /// In-memory virtual filesystem mapping normalized `/path` keys to asset bytes.
 #[derive(Clone, Default)]
 pub struct VirtualFs {
-    files: Rc<RefCell<HashMap<String, Vec<u8>>>>,
+    files: Arc<RwLock<HashMap<String, Vec<u8>>>>,
 }
 
 impl VirtualFs {
@@ -34,17 +35,17 @@ impl VirtualFs {
 
     pub fn insert(&self, path: &str, bytes: Vec<u8>) {
         let norm = normalize_virtual_path(None, path);
-        self.files.borrow_mut().insert(norm, bytes);
+        self.files.write().unwrap().insert(norm, bytes);
     }
 
     pub fn get(&self, path: &str) -> Option<Vec<u8>> {
         let norm = normalize_virtual_path(None, path);
-        self.files.borrow().get(&norm).cloned()
+        self.files.read().unwrap().get(&norm).cloned()
     }
 
     pub fn contains(&self, path: &str) -> bool {
         let norm = normalize_virtual_path(None, path);
-        self.files.borrow().contains_key(&norm)
+        self.files.read().unwrap().contains_key(&norm)
     }
 }
 

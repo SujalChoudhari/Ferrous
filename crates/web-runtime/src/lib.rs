@@ -1,36 +1,41 @@
 //! Ferrous Web Runtime
 //!
 //! Hosts the FerricJS ECMAScript engine on a Tokio async event loop and registers
-//! WinterTC (TC55) / Web Platform globals (`setTimeout`, `setInterval`, `queueMicrotask`,
-//! `performance.now`, `console`, `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`,
-//! `atob`, `btoa`, `AbortController`, `structuredClone`, `fetch`, `WebSocket`, `crypto`,
-//! `localStorage`, `sessionStorage`, `indexedDB`, `WebAssembly`).
+//! Web Platform APIs across M1–M6 (`setTimeout`, `fetch`, `WebSocket`, `crypto`,
+//! `localStorage`, `indexedDB`, `WebAssembly`, `document`/DOM, `MutationObserver`,
+//! `ResizeObserver`, `Worker`, `Blob`, `MessageChannel`, `caches`, `navigator.serviceWorker`).
 
 pub mod abort;
 pub mod crypto;
+pub mod dom_bridge;
 pub mod event_loop;
 pub mod fetch;
 pub mod performance;
+pub mod service_worker_and_cookies;
 pub mod storage;
 pub mod url_search_params;
 pub mod virtual_fs;
 pub mod wasm;
 pub mod websocket;
+pub mod workers_and_blobs;
 
-use std::{path::Path, rc::Rc};
+use std::{cell::RefCell, path::Path, rc::Rc};
 
-use boa_engine::{JsError, JsResult, JsValue, builtins::promise::PromiseState};
+use boa_engine::{JsError, JsResult, JsValue, builtins::promise::PromiseState, js_string};
+use dom_bridge::SharedDocument;
 use event_loop::{TokioJobExecutor, WebHostHooks};
 use ferricjs::{Context, evaluate_module, evaluate_script, host::HostModuleLoader, run_jobs};
+use ferrous_dom_engine::Document;
 use virtual_fs::{VirtualFs, VirtualModuleLoader};
 
-/// Isolated web-host JavaScript runtime backed by FerricJS and Tokio.
+/// Isolated web-host JavaScript runtime backed by FerricJS, Tokio, and `ferrous-dom-engine`.
 pub struct WebRuntime {
     context: Context,
     hooks: Rc<WebHostHooks>,
     #[allow(dead_code)]
     executor: Rc<TokioJobExecutor>,
     vfs: Option<VirtualFs>,
+    doc: SharedDocument,
 }
 
 impl WebRuntime {
@@ -45,6 +50,7 @@ impl WebRuntime {
     pub fn with_options(vfs: Option<VirtualFs>, storage_dir: Option<&Path>) -> JsResult<Self> {
         let executor = Rc::new(TokioJobExecutor::new());
         let hooks = Rc::new(WebHostHooks::default());
+        let doc = SharedDocument(Rc::new(RefCell::new(Document::new("Ferrous"))));
 
         let mut builder = Context::builder()
             .job_executor(executor.clone())
@@ -75,18 +81,68 @@ impl WebRuntime {
         fetch::register(&mut context, vfs.clone())?;
         websocket::register(&mut context)?;
         wasm::register(&mut context)?;
+        dom_bridge::register(&mut context, doc.clone(), vfs.clone())?;
+        workers_and_blobs::register(&mut context, vfs.clone())?;
+        service_worker_and_cookies::register(&mut context)?;
 
         Ok(Self {
             context,
             hooks,
             executor,
             vfs,
+            doc,
         })
     }
 
     /// Access the virtual filesystem, if configured.
     pub fn virtual_fs(&self) -> Option<&VirtualFs> {
         self.vfs.as_ref()
+    }
+
+    /// Access the shared `Document` for DOM inspection, layout, or rendering.
+    pub fn document(&self) -> SharedDocument {
+        self.doc.clone()
+    }
+
+    /// Load an HTML document string into the runtime's `Document`.
+    pub fn load_html(&mut self, html: &str) {
+        self.doc.0.borrow_mut().load_html(html);
+    }
+
+    /// Render the current DOM + layout to an RGBA8 framebuffer (`width * height * 4`).
+    pub fn render_rgba(&mut self) -> Vec<u8> {
+        self.doc.0.borrow_mut().render_rgba()
+    }
+
+    /// Hit-test `(x, y)` in the current layout and dispatch a bubbling DOM `click` event.
+    pub fn dispatch_click_at(&mut self, x: f32, y: f32) -> JsResult<()> {
+        let hit = self.doc.0.borrow_mut().hit_test(x, y);
+        if let Some(node_id) = hit {
+            let script = format!(
+                "(function(){{ var el = globalThis.__ferrous_wrap_node({node_id}); if (el && el.click) el.click(); }})()"
+            );
+            evaluate_script(&mut self.context, &script, Path::new("/__host_click.js"))?;
+            self.drain_event_loop()?;
+        }
+        Ok(())
+    }
+
+    /// Resize the viewport and notify all registered `ResizeObserver`s.
+    pub fn dispatch_resize(&mut self, width: u32, height: u32) -> JsResult<()> {
+        {
+            let mut doc = self.doc.0.borrow_mut();
+            doc.viewport_width = width;
+            doc.viewport_height = height;
+            doc.layout();
+        }
+        let fn_val = self
+            .context
+            .global_object()
+            .get(js_string!("__ferrous_dispatch_resize"), &mut self.context)?;
+        if let Some(f) = fn_val.as_object() {
+            f.call(&JsValue::undefined(), &[], &mut self.context)?;
+        }
+        self.drain_event_loop()
     }
 
     /// Evaluate a classic script inside the web host context and drive the event loop

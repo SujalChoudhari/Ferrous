@@ -602,6 +602,7 @@ pub fn register(context: &mut Context, storage_dir: Option<&Path>) -> JsResult<(
 
 const IDB_JS: &str = r#"
 (function (global) {
+  const idbIndexes = new Map();
   class IDBRequest {
     result = undefined;
     error = null;
@@ -726,6 +727,73 @@ const IDB_JS: &str = r#"
         req._succeed(list.length);
       });
       return req;
+    }
+
+    openCursor(range = null, direction = "next") {
+      const req = new IDBRequest();
+      this.#tx._track(() => {
+        let rows = global.__ferrous_idb_get_all(this.#dbName, this.#name).map((s) => JSON.parse(s));
+        if (direction === "prev") rows.reverse();
+        let idx = 0;
+        const advanceToMatch = () => {
+          while (idx < rows.length) {
+            const val = rows[idx];
+            const k = val && typeof val === "object" && val.id !== undefined ? val.id : idx + 1;
+            if (!range || !range.includes || range.includes(k)) {
+              const cursor = {
+                key: k,
+                primaryKey: k,
+                value: val,
+                continue() {
+                  idx++;
+                  global.queueMicrotask(() => req._succeed(advanceToMatch()));
+                },
+              };
+              return cursor;
+            }
+            idx++;
+          }
+          return null;
+        };
+        req._succeed(advanceToMatch());
+      });
+      return req;
+    }
+
+    createIndex(name, keyPath) {
+      const k = `${this.#dbName}\0${this.#name}`;
+      if (!idbIndexes.has(k)) idbIndexes.set(k, new Map());
+      idbIndexes.get(k).set(String(name), String(keyPath));
+      return { name: String(name), keyPath: String(keyPath) };
+    }
+
+    index(name) {
+      const k = `${this.#dbName}\0${this.#name}`;
+      const map = idbIndexes.get(k);
+      const kp = (map && map.get(String(name))) || String(name);
+      const dbName = this.#dbName;
+      const storeName = this.#name;
+      const tx = this.#tx;
+      return {
+        get(val) {
+          const req = new IDBRequest();
+          tx._track(() => {
+            const rows = global.__ferrous_idb_get_all(dbName, storeName).map((s) => JSON.parse(s));
+            const found = rows.find((r) => r && typeof r === "object" && r[kp] === val);
+            req._succeed(found);
+          });
+          return req;
+        },
+        getAll(val) {
+          const req = new IDBRequest();
+          tx._track(() => {
+            const rows = global.__ferrous_idb_get_all(dbName, storeName).map((s) => JSON.parse(s));
+            const matched = val === undefined ? rows : rows.filter((r) => r && typeof r === "object" && r[kp] === val);
+            req._succeed(matched);
+          });
+          return req;
+        },
+      };
     }
   }
 

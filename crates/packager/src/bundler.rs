@@ -288,6 +288,12 @@ fn main() -> ExitCode {{
         }}
     }};
 
+    if let Some(html_bytes) = vfs.get("/index.html")
+        && let Ok(html) = String::from_utf8(html_bytes)
+    {{
+        runtime.load_html(&html);
+    }}
+
 {entries_code}    ExitCode::SUCCESS
 }}
 "#
