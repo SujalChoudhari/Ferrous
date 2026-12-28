@@ -1,5 +1,5 @@
 //! `WebAssembly` host bridge (`Module`, `Instance`, `Memory`, `compile`, `instantiate`, `instantiateStreaming`)
-//! powered by `wasmi`.
+//! powered by `wasmi`, including JS function imports (`Extern::Func`) and bidirectional `Memory`.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -13,7 +13,21 @@ use boa_engine::{
     },
     property::Attribute,
 };
-use wasmi::{Engine, Extern, Linker, Memory, MemoryType, Module, Store, Val, core::ValType};
+use wasmi::{Engine, Error as WasmiError, Extern, Func, Linker, Memory, MemoryType, Module, Store, Val, core::ValType};
+
+pub struct WasmHostData {
+    context_ptr: *mut Context,
+    imported_fns: Vec<JsObject>,
+}
+
+impl Default for WasmHostData {
+    fn default() -> Self {
+        Self {
+            context_ptr: std::ptr::null_mut(),
+            imported_fns: Vec::new(),
+        }
+    }
+}
 
 #[derive(Clone, JsData, Trace, Finalize)]
 struct WasmModuleData {
@@ -25,7 +39,7 @@ struct WasmModuleData {
 
 #[derive(Clone)]
 struct WasmMemoryInner {
-    store: Rc<RefCell<Store<()>>>,
+    store: Rc<RefCell<Store<WasmHostData>>>,
     memory: Memory,
     js_buffer: Rc<RefCell<Option<JsObject>>>,
 }
@@ -173,8 +187,8 @@ fn instantiate_module(
     import_obj: &JsValue,
     context: &mut Context,
 ) -> JsResult<JsObject> {
-    let mut store = Store::new(&mod_data.engine, ());
-    let mut linker = Linker::<()>::new(&mod_data.engine);
+    let mut store = Store::new(&mod_data.engine, WasmHostData::default());
+    let mut linker = Linker::<WasmHostData>::new(&mod_data.engine);
 
     if let Some(imports) = import_obj.as_object() {
         for imp in mod_data.module.imports() {
@@ -192,26 +206,51 @@ fn instantiate_module(
             {
                 let _ = linker.define(mod_name, field_name, mem_data.inner.memory);
             } else if let wasmi::ExternType::Func(func_ty) = imp.ty()
-                && item_val.is_callable()
+                && let Some(cb_obj) = item_val.as_object().filter(|o| o.is_callable())
             {
-                // For synchronous pure host imports without re-entering Boa Context across WASM calls,
-                // support standard numeric stub or no-op if needed; full JS callback bridging would
-                // require passing Context pointer carefully.
-                let _ = func_ty;
+                let fn_idx = store.data().imported_fns.len();
+                store.data_mut().imported_fns.push(cb_obj);
+                let result_tys = func_ty.results().to_vec();
+                let host_fn = Func::new(
+                    &mut store,
+                    func_ty.clone(),
+                    move |caller, params, results| {
+                        let ctx_ptr = caller.data().context_ptr;
+                        if ctx_ptr.is_null() {
+                            return Err(WasmiError::new("JS host context unavailable during WASM call"));
+                        }
+                        let js_fn = caller.data().imported_fns[fn_idx].clone();
+                        // SAFETY: `context_ptr` is set exclusively for the synchronous duration of
+                        // `ExportedFuncState` invocation on the single JS host thread.
+                        let ctx = unsafe { &mut *ctx_ptr };
+                        let js_args: Vec<JsValue> = params.iter().map(wasm_to_js_val).collect();
+                        let ret = js_fn
+                            .call(&JsValue::undefined(), &js_args, ctx)
+                            .map_err(|e| WasmiError::new(format!("JS import threw: {e}")))?;
+                        if let Some((first_out, first_ty)) = results.first_mut().zip(result_tys.first()) {
+                            *first_out = js_to_wasm_val(&ret, *first_ty, ctx)
+                                .map_err(|e| WasmiError::new(format!("JS import return error: {e}")))?;
+                        }
+                        Ok(())
+                    },
+                );
+                let _ = linker.define(mod_name, field_name, host_fn);
             }
         }
     }
 
-    let instance = linker
+    store.data_mut().context_ptr = context as *mut Context;
+    let instance_res = linker
         .instantiate(&mut store, &mod_data.module)
-        .and_then(|pre| pre.start(&mut store))
-        .map_err(|err| {
-            JsNativeError::error().with_message(format!("WebAssembly instantiation error: {err}"))
-        })?;
+        .and_then(|pre| pre.start(&mut store));
+    store.data_mut().context_ptr = std::ptr::null_mut();
+
+    let instance = instance_res.map_err(|err| {
+        JsNativeError::error().with_message(format!("WebAssembly instantiation error: {err}"))
+    })?;
 
     let store_rc = Rc::new(RefCell::new(store));
 
-    // Collect exported memories before initializing exports_init so context isn't borrowed twice
     let mut exported_memories: Vec<WasmMemoryInner> = Vec::new();
     let mut mem_objects: Vec<(String, JsObject)> = Vec::new();
 
@@ -244,7 +283,7 @@ fn instantiate_module(
 
     #[derive(Clone)]
     struct ExportedFuncState {
-        store: Rc<RefCell<Store<()>>>,
+        store: Rc<RefCell<Store<WasmHostData>>>,
         func: wasmi::Func,
         memories: Vec<WasmMemoryInner>,
     }
@@ -279,13 +318,13 @@ fn instantiate_module(
                         let mut results = vec![Val::I32(0); result_len];
                         {
                             let mut store = state.store.borrow_mut();
-                            state
-                                .func
-                                .call(&mut *store, &wasm_args, &mut results)
-                                .map_err(|e| {
-                                    JsNativeError::error()
-                                        .with_message(format!("WebAssembly runtime error: {e}"))
-                                })?;
+                            store.data_mut().context_ptr = ctx as *mut Context;
+                            let call_res = state.func.call(&mut *store, &wasm_args, &mut results);
+                            store.data_mut().context_ptr = std::ptr::null_mut();
+                            call_res.map_err(|e| {
+                                JsNativeError::error()
+                                    .with_message(format!("WebAssembly runtime error: {e}"))
+                            })?;
                         }
                         for m in &state.memories {
                             let _ = m.sync_to_js(ctx);
@@ -372,7 +411,7 @@ pub fn register(context: &mut Context) -> JsResult<()> {
             Some(max_val.to_u32(ctx)?)
         };
         let engine = Engine::default();
-        let mut store = Store::new(&engine, ());
+        let mut store = Store::new(&engine, WasmHostData::default());
         let mem_ty = MemoryType::new(initial, maximum).map_err(|e| {
             JsNativeError::range().with_message(format!("invalid MemoryType: {e}"))
         })?;
@@ -457,7 +496,6 @@ pub fn register(context: &mut Context) -> JsResult<()> {
         Attribute::WRITABLE | Attribute::CONFIGURABLE,
     )?;
 
-    // Wire WebAssembly.instantiateStreaming(responsePromise, importObject)
     context.eval(boa_engine::Source::from_bytes(
         r#"
         WebAssembly.instantiateStreaming = async function (source, importObject) {

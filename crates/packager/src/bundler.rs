@@ -16,12 +16,18 @@ pub enum EntryScript {
 pub struct DiscoveredBundle {
     pub assets: Vec<(String, PathBuf)>,
     pub entries: Vec<EntryScript>,
+    pub base_origin: Option<String>,
 }
 
-/// Collect all files in `dist_dir` and discover entry scripts from `index.html`.
-pub fn discover_bundle(dist_dir: &Path) -> Result<DiscoveredBundle, String> {
-    let root = fs::canonicalize(dist_dir)
-        .map_err(|e| format!("failed to resolve {}: {e}", dist_dir.display()))?;
+/// Collect all files in `dist_dir` (or fetch a live `http(s)://` URL) and discover entry scripts.
+pub fn discover_bundle(target: &Path, scratch_dir: &Path) -> Result<DiscoveredBundle, String> {
+    let target_str = target.to_string_lossy();
+    if target_str.starts_with("http://") || target_str.starts_with("https://") {
+        return ingest_live_site(&target_str, scratch_dir);
+    }
+
+    let root = fs::canonicalize(target)
+        .map_err(|e| format!("failed to resolve {}: {e}", target.display()))?;
     if !root.is_dir() {
         return Err(format!("{} is not a directory", root.display()));
     }
@@ -36,7 +42,6 @@ pub fn discover_bundle(dist_dir: &Path) -> Result<DiscoveredBundle, String> {
             .map_err(|e| format!("failed to read {}: {e}", index_path.display()))?;
         parse_html_scripts(&html)
     } else {
-        // Fallback: single entry file if no index.html
         let mut found = Vec::new();
         for (cand, is_mod) in [
             ("/main.mjs", true),
@@ -62,7 +67,61 @@ pub fn discover_bundle(dist_dir: &Path) -> Result<DiscoveredBundle, String> {
         ));
     }
 
-    Ok(DiscoveredBundle { assets, entries })
+    Ok(DiscoveredBundle {
+        assets,
+        entries,
+        base_origin: None,
+    })
+}
+
+fn ingest_live_site(site_url: &str, scratch_dir: &Path) -> Result<DiscoveredBundle, String> {
+    let parsed = url::Url::parse(site_url).map_err(|e| format!("invalid URL {site_url}: {e}"))?;
+    let origin = parsed.origin().ascii_serialization();
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("Mozilla/5.0 (X11; Linux x86_64) Ferrous/0.1")
+        .build()
+        .map_err(|e| format!("reqwest client init failed: {e}"))?;
+
+    let html = client
+        .get(site_url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.text())
+        .map_err(|e| format!("failed to fetch {site_url}: {e}"))?;
+
+    let ingest_dir = scratch_dir.join("ingested");
+    fs::create_dir_all(&ingest_dir).map_err(|e| format!("mkdir ingested: {e}"))?;
+    let index_disk = ingest_dir.join("index.html");
+    fs::write(&index_disk, html.as_bytes()).map_err(|e| format!("write index.html: {e}"))?;
+
+    let mut assets = vec![("/index.html".to_string(), index_disk)];
+    let entries = parse_html_scripts(&html);
+
+    for entry in &entries {
+        if let EntryScript::External { path, .. } = entry {
+            let full_url = parsed
+                .join(path.trim_start_matches('/'))
+                .map_err(|e| format!("bad script url {path}: {e}"))?;
+            let bytes = client
+                .get(full_url.clone())
+                .send()
+                .and_then(|r| r.error_for_status())
+                .and_then(|r| r.bytes())
+                .map_err(|e| format!("failed to fetch {full_url}: {e}"))?;
+            let disk_path = ingest_dir.join(path.trim_start_matches('/'));
+            if let Some(parent) = disk_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fs::write(&disk_path, &bytes).map_err(|e| format!("write {path}: {e}"))?;
+            assets.push((path.clone(), disk_path));
+        }
+    }
+
+    Ok(DiscoveredBundle {
+        assets,
+        entries,
+        base_origin: Some(origin),
+    })
 }
 
 fn collect_files(
@@ -177,11 +236,11 @@ pub fn build_bundle(
     output: &Path,
     release: bool,
 ) -> Result<(), String> {
-    let bundle = discover_bundle(dist_dir)?;
     let temp = tempfile::Builder::new()
         .prefix("ferrous-build-")
         .tempdir()
         .map_err(|e| format!("failed to create temp dir: {e}"))?;
+    let bundle = discover_bundle(dist_dir, temp.path())?;
 
     let web_runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -190,6 +249,8 @@ pub fn build_bundle(
         .ok_or_else(|| "failed to locate crates/web-runtime".to_string())?;
     let web_runtime_dir = fs::canonicalize(&web_runtime_dir)
         .map_err(|e| format!("failed to canonicalize {}: {e}", web_runtime_dir.display()))?;
+    let dom_engine_dir = fs::canonicalize(web_runtime_dir.parent().unwrap().join("dom-engine"))
+        .map_err(|e| format!("failed to canonicalize dom-engine: {e}"))?;
 
     let cargo_toml = format!(
         r#"[package]
@@ -199,8 +260,10 @@ edition = "2024"
 
 [dependencies]
 boa_engine = "=0.22.0"
+ferrous-dom-engine = {{ path = {:?} }}
 ferrous-web-runtime = {{ path = {:?} }}
 "#,
+        dom_engine_dir.display().to_string(),
         web_runtime_dir.display().to_string()
     );
     fs::write(temp.path().join("Cargo.toml"), cargo_toml)
@@ -242,15 +305,46 @@ ferrous-web-runtime = {{ path = {:?} }}
         }
     }
 
+    let base_origin_expr = match &bundle.base_origin {
+        Some(o) => format!("Some({o:?}.to_string())"),
+        None => "None".to_string(),
+    };
+
     let main_rs = format!(
         r#"use std::{{path::Path, process::ExitCode}};
 use boa_engine::{{JsError, builtins::promise::PromiseState}};
+use ferrous_dom_engine::window::{{WindowHost, has_display, run_window_loop}};
 use ferrous_web_runtime::{{
     WebRuntime,
     format_js_error,
     storage::default_storage_dir,
     virtual_fs::VirtualFs,
 }};
+
+struct FerrousWindowHost {{
+    runtime: WebRuntime,
+}}
+
+impl WindowHost for FerrousWindowHost {{
+    fn render_rgba(&mut self, width: u32, height: u32) -> Vec<u8> {{
+        {{
+            let doc_rc = self.runtime.document();
+            let mut doc = doc_rc.0.borrow_mut();
+            doc.viewport_width = width;
+            doc.viewport_height = height;
+        }}
+        self.runtime.render_rgba()
+    }}
+    fn on_click(&mut self, x: f32, y: f32) {{
+        let _ = self.runtime.dispatch_click_at(x, y);
+    }}
+    fn on_resize(&mut self, width: u32, height: u32) {{
+        let _ = self.runtime.dispatch_resize(width, height);
+    }}
+    fn on_tick(&mut self) {{
+        let _ = self.runtime.drain_event_loop();
+    }}
+}}
 
 fn run_entry(runtime: &mut WebRuntime, source: &str, path: &Path, is_module: bool) {{
     if is_module {{
@@ -277,10 +371,11 @@ fn run_entry(runtime: &mut WebRuntime, source: &str, path: &Path, is_module: boo
 }}
 
 fn main() -> ExitCode {{
+    let headless = std::env::args().any(|a| a == "--headless") || !has_display();
     let vfs = VirtualFs::from_static(&[
 {assets_code}    ]);
     let storage_dir = default_storage_dir();
-    let mut runtime = match WebRuntime::with_options(Some(vfs.clone()), storage_dir.as_deref()) {{
+    let mut runtime = match WebRuntime::with_bundle_options(Some(vfs.clone()), storage_dir.as_deref(), {base_origin_expr}) {{
         Ok(rt) => rt,
         Err(err) => {{
             eprintln!("ferrous-app: init failed: {{}}", format_js_error(&err));
@@ -294,7 +389,15 @@ fn main() -> ExitCode {{
         runtime.load_html(&html);
     }}
 
-{entries_code}    ExitCode::SUCCESS
+{entries_code}
+    if !headless {{
+        let title = runtime.document().0.borrow().title.clone();
+        if let Err(err) = run_window_loop(title, 1024, 768, FerrousWindowHost {{ runtime }}) {{
+            eprintln!("ferrous-app: window error: {{err}}");
+            return ExitCode::FAILURE;
+        }}
+    }}
+    ExitCode::SUCCESS
 }}
 "#
     );

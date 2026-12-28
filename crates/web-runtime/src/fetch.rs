@@ -17,9 +17,19 @@ use boa_engine::{
 use crate::virtual_fs::{VirtualFs, normalize_virtual_path};
 
 #[derive(Clone)]
+pub struct SharedCookieJar(pub Rc<RefCell<BTreeMap<String, String>>>);
+
+impl Finalize for SharedCookieJar {}
+unsafe impl Trace for SharedCookieJar {
+    boa_engine::gc::empty_trace!();
+}
+
+#[derive(Clone)]
 struct FetchState {
     client: reqwest::Client,
     vfs: Option<VirtualFs>,
+    base_origin: Option<String>,
+    cookies: SharedCookieJar,
 }
 
 impl Finalize for FetchState {}
@@ -82,6 +92,7 @@ fn build_response_object(
     body: Vec<u8>,
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    let body_for_stream = body.clone();
     let body_holder = ResponseBody(Rc::new(RefCell::new(Some(body))));
 
     let text_fn = NativeFunction::from_copy_closure_with_captures(
@@ -171,6 +182,52 @@ fn build_response_object(
         init.build()
     };
 
+    let stream_ctor = context
+        .global_object()
+        .get(js_string!("ReadableStream"), context)?;
+    let body_stream = if stream_ctor.is_object() {
+        let u8_arr = boa_engine::object::builtins::JsUint8Array::from_iter(
+            body_for_stream.iter().copied(),
+            context,
+        )?;
+        let u8_val: JsValue = u8_arr.into();
+        #[derive(Clone)]
+        struct StreamBytes(JsValue);
+        impl Finalize for StreamBytes {}
+        unsafe impl Trace for StreamBytes {
+            boa_engine::gc::empty_trace!();
+        }
+        let start_fn = NativeFunction::from_copy_closure_with_captures(
+            |_, args, st, ctx| {
+                let ctrl = args.get_or_undefined(0);
+                if let Some(c_obj) = ctrl.as_object() {
+                    let enq = c_obj.get(js_string!("enqueue"), ctx)?;
+                    if let Some(ef) = enq.as_object() {
+                        ef.call(ctrl, std::slice::from_ref(&st.0), ctx)?;
+                    }
+                    let cls = c_obj.get(js_string!("close"), ctx)?;
+                    if let Some(cf) = cls.as_object() {
+                        cf.call(ctrl, &[], ctx)?;
+                    }
+                }
+                Ok(JsValue::undefined())
+            },
+            StreamBytes(u8_val),
+        )
+        .to_js_function(context.realm());
+        let src_obj = ObjectInitializer::new(context)
+            .property(js_string!("start"), start_fn, Attribute::READONLY)
+            .build();
+        stream_ctor
+            .as_object()
+            .unwrap()
+            .construct(&[src_obj.into()], None, context)
+            .map(JsValue::from)
+            .unwrap_or_else(|_| JsValue::null())
+    } else {
+        JsValue::null()
+    };
+
     let ok = (200..300).contains(&status);
     let resp = ObjectInitializer::new(context)
         .property(js_string!("ok"), ok, Attribute::READONLY)
@@ -182,6 +239,7 @@ fn build_response_object(
         )
         .property(js_string!("url"), js_string!(url), Attribute::READONLY)
         .property(js_string!("headers"), headers_obj, Attribute::READONLY)
+        .property(js_string!("body"), body_stream, Attribute::READONLY)
         .function(text_fn, js_string!("text"), 0)
         .function(json_fn, js_string!("json"), 0)
         .function(ab_fn, js_string!("arrayBuffer"), 0)
@@ -191,7 +249,12 @@ fn build_response_object(
 }
 
 /// Register `fetch(input, init?)` on `context`.
-pub fn register(context: &mut Context, vfs: Option<VirtualFs>) -> JsResult<()> {
+pub fn register(
+    context: &mut Context,
+    vfs: Option<VirtualFs>,
+    base_origin: Option<String>,
+    cookies: SharedCookieJar,
+) -> JsResult<()> {
     let client = reqwest::Client::builder()
         .danger_accept_invalid_certs(
             std::env::var("FERROUS_TLS_INSECURE").is_ok_and(|v| v == "1"),
@@ -199,7 +262,12 @@ pub fn register(context: &mut Context, vfs: Option<VirtualFs>) -> JsResult<()> {
         .build()
         .map_err(|err| JsNativeError::error().with_message(format!("reqwest init failed: {err}")))?;
 
-    let state = FetchState { client, vfs };
+    let state = FetchState {
+        client,
+        vfs,
+        base_origin,
+        cookies,
+    };
 
     let fetch_fn = NativeFunction::from_copy_closure_with_captures(
         |_, args, st, ctx| {
@@ -255,9 +323,14 @@ pub fn register(context: &mut Context, vfs: Option<VirtualFs>) -> JsResult<()> {
             if let Some(vfs) = &st.vfs
                 && (url_str.starts_with('/')
                     || url_str.starts_with("http://ferrous.local")
-                    || url_str.starts_with("https://ferrous.local"))
+                    || url_str.starts_with("https://ferrous.local")
+                    || url_str.starts_with("blob:"))
             {
-                let norm = normalize_virtual_path(None, &url_str);
+                let norm = if url_str.starts_with("blob:") {
+                    url_str.clone()
+                } else {
+                    normalize_virtual_path(None, &url_str)
+                };
                 if let Some(bytes) = vfs.get(&norm) {
                     let mut hdrs = BTreeMap::new();
                     if norm.ends_with(".wasm") {
@@ -273,9 +346,34 @@ pub fn register(context: &mut Context, vfs: Option<VirtualFs>) -> JsResult<()> {
                     let resp = build_response_object(200, "OK", &url_str, hdrs, bytes, ctx)?;
                     return Ok(JsPromise::resolve(resp, ctx)?.into());
                 }
-                let resp = build_response_object(404, "Not Found", &url_str, BTreeMap::new(), Vec::new(), ctx)?;
-                return Ok(JsPromise::resolve(resp, ctx)?.into());
+                if st.base_origin.is_none() || url_str.starts_with("blob:") {
+                    let resp = build_response_object(404, "Not Found", &url_str, BTreeMap::new(), Vec::new(), ctx)?;
+                    return Ok(JsPromise::resolve(resp, ctx)?.into());
+                }
             }
+
+            let resolved_url = if url_str.starts_with('/')
+                && let Some(origin) = &st.base_origin
+            {
+                format!("{}{}", origin.trim_end_matches('/'), url_str)
+            } else {
+                url_str
+            };
+
+            let cookie_header = {
+                let jar = st.cookies.0.borrow();
+                if jar.is_empty() {
+                    None
+                } else {
+                    Some(
+                        jar.iter()
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    )
+                }
+            };
+            let cookies_for_resp = st.cookies.clone();
 
             let (promise, resolvers) = JsPromise::new_pending(ctx);
             let client = st.client.clone();
@@ -316,7 +414,10 @@ pub fn register(context: &mut Context, vfs: Option<VirtualFs>) -> JsResult<()> {
             let job = NativeAsyncJob::new(async move |context| {
                 let method = reqwest::Method::from_bytes(method_str.as_bytes())
                     .unwrap_or(reqwest::Method::GET);
-                let mut builder = client.request(method, &url_str);
+                let mut builder = client.request(method, &resolved_url);
+                if let Some(ch) = cookie_header {
+                    builder = builder.header("Cookie", ch);
+                }
                 for (k, v) in req_headers {
                     builder = builder.header(k, v);
                 }
@@ -341,9 +442,23 @@ pub fn register(context: &mut Context, vfs: Option<VirtualFs>) -> JsResult<()> {
                             let status_text = resp.status().canonical_reason().unwrap_or("").to_string();
                             let final_url = resp.url().to_string();
                             let mut hdrs = BTreeMap::new();
+                            let mut set_cookies = Vec::new();
                             for (k, v) in resp.headers() {
                                 if let Ok(vs) = v.to_str() {
+                                    if k.as_str().eq_ignore_ascii_case("set-cookie") {
+                                        set_cookies.push(vs.to_string());
+                                    }
                                     hdrs.insert(k.as_str().to_ascii_lowercase(), vs.to_string());
+                                }
+                            }
+                            if !set_cookies.is_empty() {
+                                let mut jar = cookies_for_resp.0.borrow_mut();
+                                for sc in set_cookies {
+                                    if let Some(pair) = sc.split(';').next()
+                                        && let Some((ck, cv)) = pair.split_once('=')
+                                    {
+                                        jar.insert(ck.trim().to_string(), cv.trim().to_string());
+                                    }
                                 }
                             }
                             match resp.bytes().await {

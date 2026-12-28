@@ -10,6 +10,7 @@ pub mod crypto;
 pub mod dom_bridge;
 pub mod event_loop;
 pub mod fetch;
+pub mod m7_apis;
 pub mod performance;
 pub mod service_worker_and_cookies;
 pub mod storage;
@@ -19,13 +20,14 @@ pub mod wasm;
 pub mod websocket;
 pub mod workers_and_blobs;
 
-use std::{cell::RefCell, path::Path, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, path::Path, rc::Rc};
 
 use boa_engine::{JsError, JsResult, JsValue, builtins::promise::PromiseState, js_string};
 use dom_bridge::SharedDocument;
 use event_loop::{TokioJobExecutor, WebHostHooks};
 use ferricjs::{Context, evaluate_module, evaluate_script, host::HostModuleLoader, run_jobs};
 use ferrous_dom_engine::Document;
+use fetch::SharedCookieJar;
 use virtual_fs::{VirtualFs, VirtualModuleLoader};
 
 /// Isolated web-host JavaScript runtime backed by FerricJS, Tokio, and `ferrous-dom-engine`.
@@ -48,9 +50,19 @@ impl WebRuntime {
     /// Create a new web runtime with an optional `VirtualFs` (for bundled web apps)
     /// and an optional persistent `storage_dir` (for `localStorage` and `indexedDB`).
     pub fn with_options(vfs: Option<VirtualFs>, storage_dir: Option<&Path>) -> JsResult<Self> {
+        Self::with_bundle_options(vfs, storage_dir, None)
+    }
+
+    /// Create a new web runtime with `VirtualFs`, persistent `storage_dir`, and optional remote `base_origin`.
+    pub fn with_bundle_options(
+        vfs: Option<VirtualFs>,
+        storage_dir: Option<&Path>,
+        base_origin: Option<String>,
+    ) -> JsResult<Self> {
         let executor = Rc::new(TokioJobExecutor::new());
         let hooks = Rc::new(WebHostHooks::default());
         let doc = SharedDocument(Rc::new(RefCell::new(Document::new("Ferrous"))));
+        let cookies = SharedCookieJar(Rc::new(RefCell::new(BTreeMap::new())));
 
         let mut builder = Context::builder()
             .job_executor(executor.clone())
@@ -78,11 +90,12 @@ impl WebRuntime {
         abort::register(&mut context)?;
         crypto::register(&mut context)?;
         storage::register(&mut context, storage_dir)?;
-        fetch::register(&mut context, vfs.clone())?;
-        websocket::register(&mut context)?;
-        wasm::register(&mut context)?;
         dom_bridge::register(&mut context, doc.clone(), vfs.clone())?;
         workers_and_blobs::register(&mut context, vfs.clone())?;
+        m7_apis::register(&mut context)?;
+        fetch::register(&mut context, vfs.clone(), base_origin, cookies)?;
+        websocket::register(&mut context)?;
+        wasm::register(&mut context)?;
         service_worker_and_cookies::register(&mut context)?;
 
         Ok(Self {

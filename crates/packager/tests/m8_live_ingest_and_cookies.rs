@@ -1,0 +1,119 @@
+use std::{
+    io::{Read, Write},
+    net::TcpListener,
+    path::Path,
+    process::Command,
+};
+
+use ferrous_web_runtime::WebRuntime;
+
+fn ferrous_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_ferrous")
+}
+
+fn spawn_live_site_server() -> (u16, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming().take(8) {
+            let Ok(mut sock) = stream else {
+                break;
+            };
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("GET /assets/app.mjs") {
+                    let js = r#"
+                        await fetch("/api/login");
+                        const res = await (await fetch("/api/me")).json();
+                        document.getElementById("status").textContent = res.user + ":" + res.cookie;
+                        console.log("LIVE_OK:" + document.getElementById("status").textContent);
+                    "#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        js.len(),
+                        js
+                    )
+                } else if req.starts_with("GET /api/login") {
+                    let body = r#"{"ok":true}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nSet-Cookie: sid=ferr99; Path=/\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if req.starts_with("GET /api/me") {
+                    let has_cookie = req.contains("sid=ferr99");
+                    let body = format!(r#"{{"user":"sujal","cookie":{has_cookie}}}"#);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let html = r#"<!doctype html><html><head><title>LiveSite</title></head><body><div id="status">loading</div><script type="module" src="/assets/app.mjs"></script></body></html>"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    (port, handle)
+}
+
+#[test]
+fn ferrous_build_ingests_live_url_with_cookie_jar_and_remote_fetch_fallback() {
+    let (port, _srv) = spawn_live_site_server();
+    let out_dir = tempfile::tempdir().unwrap();
+    let bin_path = out_dir.path().join("live-app");
+    let url = format!("http://127.0.0.1:{port}/");
+
+    let build_out = Command::new(ferrous_bin())
+        .args(["build", "--debug", &url, "-o", bin_path.to_str().unwrap()])
+        .output()
+        .expect("run ferrous build <url>");
+
+    assert!(
+        build_out.status.success(),
+        "ferrous build <url> failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+
+    let run_out = Command::new(&bin_path)
+        .arg("--headless")
+        .current_dir("/tmp")
+        .output()
+        .expect("run compiled live binary");
+
+    assert!(
+        run_out.status.success(),
+        "compiled live binary failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(stdout.contains("LIVE_OK:sujal:true"), "stdout: {stdout}");
+}
+
+#[test]
+fn large_multi_megabyte_minified_bundle_executes_cleanly() {
+    // Generate ~4 MB of realistic minified-style JS chunks + dispatcher to stress-test memory & parse speed
+    let mut big_js = String::with_capacity(4 * 1024 * 1024);
+    big_js.push_str("var __acc = 0;\n");
+    for i in 0..40_000 {
+        big_js.push_str(&format!(
+            "function __fn_{i}(x){{return (x+{i})&1023;}}__acc+=__fn_{i}({i});\n"
+        ));
+    }
+    big_js.push_str("__acc;");
+
+    let mut rt = WebRuntime::with_options(None, None).unwrap();
+    let val = rt.eval_script(&big_js, Path::new("/bundle.min.js")).unwrap();
+    assert!(val.as_number().is_some());
+}
