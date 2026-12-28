@@ -1,11 +1,16 @@
 use std::{fs, path::PathBuf, process::ExitCode};
 
+use boa_engine::{JsError, builtins::promise::PromiseState};
 use clap::{Parser, Subcommand};
 use ferrous_dom_engine::Document;
-use ferrous_web_runtime::WebRuntime;
+use ferrous_web_runtime::{WebRuntime, format_js_error};
 
 #[derive(Parser)]
-#[command(name = "ferrous", version, about = "Web runtime & site-to-binary compiler powered by FerricJS")]
+#[command(
+    name = "ferrous",
+    version,
+    about = "Web runtime & site-to-binary compiler powered by FerricJS"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -15,18 +20,22 @@ struct Cli {
 enum Command {
     /// Run a local JavaScript file or inline expression in the Ferrous web host
     Run {
-        /// Path to a JavaScript file
+        /// Path to a JavaScript file (.js or .mjs)
         file: Option<PathBuf>,
         /// Evaluate an inline script expression
         #[arg(short = 'e', long = "eval")]
         eval: Option<String>,
+        /// Force ES module evaluation
+        #[arg(long)]
+        module: bool,
     },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::Run { file, eval } => {
+        Command::Run { file, eval, module } => {
+            let is_eval = eval.is_some();
             let (source, origin) = if let Some(expr) = eval {
                 (expr, PathBuf::from("/eval.js"))
             } else if let Some(path) = file {
@@ -42,23 +51,49 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             };
 
+            let is_module = module
+                || origin
+                    .extension()
+                    .is_some_and(|ext| ext == "mjs");
+
             let _doc = Document::new("Ferrous");
             let mut runtime = match WebRuntime::new() {
                 Ok(rt) => rt,
                 Err(err) => {
-                    eprintln!("ferrous: failed to initialize runtime: {err}");
+                    eprintln!("ferrous: failed to initialize runtime: {}", format_js_error(&err));
                     return ExitCode::FAILURE;
                 }
             };
 
-            match runtime.eval_script(&source, &origin) {
-                Ok(val) => {
-                    println!("{}", val.display());
-                    ExitCode::SUCCESS
+            if is_module {
+                match runtime.eval_module(&source, &origin) {
+                    Ok(PromiseState::Fulfilled(_)) => ExitCode::SUCCESS,
+                    Ok(PromiseState::Rejected(reason)) => {
+                        let err = JsError::from_opaque(reason);
+                        eprintln!("ferrous: unhandled module rejection: {}", format_js_error(&err));
+                        ExitCode::FAILURE
+                    }
+                    Ok(PromiseState::Pending) => {
+                        eprintln!("ferrous: module evaluation remained pending after event loop drained");
+                        ExitCode::FAILURE
+                    }
+                    Err(err) => {
+                        eprintln!("ferrous: runtime error: {}", format_js_error(&err));
+                        ExitCode::FAILURE
+                    }
                 }
-                Err(err) => {
-                    eprintln!("ferrous: runtime error: {err}");
-                    ExitCode::FAILURE
+            } else {
+                match runtime.eval_script(&source, &origin) {
+                    Ok(val) => {
+                        if is_eval && !val.is_undefined() {
+                            println!("{}", val.display());
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("ferrous: runtime error: {}", format_js_error(&err));
+                        ExitCode::FAILURE
+                    }
                 }
             }
         }
