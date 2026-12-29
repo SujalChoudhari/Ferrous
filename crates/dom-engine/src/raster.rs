@@ -276,8 +276,10 @@ fn fill_rounded_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32
     let Some(path) = rounded_rect_path(x, y, w, h, r) else {
         return;
     };
-    let mut paint = Paint::default();
-    paint.anti_alias = true;
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
     paint.set_color(Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]));
     pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
 }
@@ -296,8 +298,10 @@ fn stroke_rounded_rect(
     let Some(path) = rounded_rect_path(x, y, w, h, r) else {
         return;
     };
-    let mut paint = Paint::default();
-    paint.anti_alias = true;
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
     paint.set_color(Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]));
     // Avoid tiny-skia 0.11 hairline_aa debug_assert panic when stroke width <= 1.0 on subpixel geometry.
     let stroke = Stroke {

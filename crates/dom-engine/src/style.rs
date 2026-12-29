@@ -623,7 +623,7 @@ pub fn parse_color(v: &str) -> Option<[u8; 4]> {
         .and_then(|r| r.strip_suffix(')'))
     {
         let parts: Vec<&str> = inner
-            .split(|c: char| c == ',' || c == '/')
+            .split([',', '/'])
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .collect();

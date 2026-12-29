@@ -107,8 +107,10 @@ impl Canvas2d {
         let Some(path) = pb.finish() else {
             return;
         };
-        let mut paint = Paint::default();
-        paint.anti_alias = true;
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
         paint.set_color(Color::from_rgba8(
             self.stroke_color[0],
             self.stroke_color[1],
@@ -180,8 +182,10 @@ impl Canvas2d {
         let Some(path) = pb.finish() else {
             return;
         };
-        let mut paint = Paint::default();
-        paint.anti_alias = true;
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
         paint.set_color(Color::from_rgba8(
             self.stroke_color[0],
             self.stroke_color[1],

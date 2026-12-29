@@ -361,7 +361,7 @@ pub fn compute_layout_with_rules(
     if let Some(root_tid) = build_node(
         tree.root,
         tree,
-        &rules,
+        rules,
         &root_default,
         false,
         false,

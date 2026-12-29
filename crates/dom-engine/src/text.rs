@@ -188,8 +188,10 @@ pub fn draw_text_ttf(
     let ascender = f32::from(face.ascender()) * scale;
     let baseline_y = y + ascender;
 
-    let mut paint = Paint::default();
-    paint.anti_alias = true;
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
     paint.set_color(Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]));
 
     let mut cx = x;
