@@ -1,0 +1,17 @@
+[package]
+name = "ferrous-electron-compat"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Electron API compatibility layer on top of FerricJS (Boa) and ferrous-webview-host"
+
+[dependencies]
+boa_engine = "=0.22.0"
+ferrous-web-runtime = { path = "../web-runtime" }
+ferrous-webview-host = { path = "../webview-host" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tao = "0.34"
+
+[dev-dependencies]
+tempfile = "3"

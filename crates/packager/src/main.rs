@@ -31,9 +31,9 @@ enum Command {
         #[arg(long)]
         module: bool,
     },
-    /// Bundle a web app directory (dist/) into a standalone native executable
+    /// Bundle a web app directory (dist/), URL, or Electron app into a standalone native executable
     Build {
-        /// Path to the web bundle directory (containing index.html and assets)
+        /// Path to the web bundle directory, http(s):// URL, or Electron app directory
         dir: PathBuf,
         /// Output executable path
         #[arg(short = 'o', long = "output", default_value = "ferrous-app")]
@@ -41,6 +41,21 @@ enum Command {
         /// Build in debug mode (faster compile) instead of release
         #[arg(long)]
         debug: bool,
+        /// Use OS native WebView (Edge WebView2 / WebKit) instead of custom DOM renderer
+        #[arg(long)]
+        webview: bool,
+        /// Enable WebView developer tools (implies --webview)
+        #[arg(long)]
+        devtools: bool,
+        /// Optional FerricJS main-process script for WebView IPC
+        #[arg(long)]
+        main: Option<PathBuf>,
+        /// Optional preload script injected into WebView before page scripts
+        #[arg(long)]
+        preload: Option<PathBuf>,
+        /// Package an Electron application directory (implies --webview and Electron compat)
+        #[arg(long)]
+        electron: bool,
     },
 }
 
@@ -118,8 +133,25 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Command::Build { dir, output, debug } => {
-            if let Err(err) = bundler::build_bundle(&dir, &output, !debug) {
+        Command::Build {
+            dir,
+            output,
+            debug,
+            webview,
+            devtools,
+            main,
+            preload,
+            electron,
+        } => {
+            let opts = bundler::BuildOptions {
+                release: !debug,
+                webview: webview || devtools || electron,
+                devtools,
+                main_script: main,
+                preload_script: preload,
+                electron,
+            };
+            if let Err(err) = bundler::build_bundle_with_options(&dir, &output, &opts) {
                 eprintln!("ferrous build: {err}");
                 return ExitCode::FAILURE;
             }

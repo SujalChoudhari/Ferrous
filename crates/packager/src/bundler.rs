@@ -350,12 +350,46 @@ fn extract_attr(tag: &str, name: &str) -> Option<String> {
     }
 }
 
+/// Options for building a standalone Ferrous executable.
+#[derive(Debug, Clone, Default)]
+pub struct BuildOptions {
+    pub release: bool,
+    pub webview: bool,
+    pub devtools: bool,
+    pub main_script: Option<PathBuf>,
+    pub preload_script: Option<PathBuf>,
+    pub electron: bool,
+}
+
 /// Build a standalone native binary from `dist_dir` and write it to `output`.
+#[allow(dead_code)]
 pub fn build_bundle(
     dist_dir: &Path,
     output: &Path,
     release: bool,
 ) -> Result<(), String> {
+    build_bundle_with_options(
+        dist_dir,
+        output,
+        &BuildOptions {
+            release,
+            ..Default::default()
+        },
+    )
+}
+
+/// Build a standalone native binary from `dist_dir` (or URL / Electron app) with full options.
+pub fn build_bundle_with_options(
+    dist_dir: &Path,
+    output: &Path,
+    opts: &BuildOptions,
+) -> Result<(), String> {
+    let use_webview = opts.webview || opts.devtools || opts.electron;
+    if use_webview {
+        return build_webview_bundle(dist_dir, output, opts);
+    }
+
+    let release = opts.release;
     let temp = tempfile::Builder::new()
         .prefix("ferrous-build-")
         .tempdir()
@@ -595,6 +629,279 @@ fn main() -> ExitCode {{
     }
 
     let profile = if release { "release" } else { "debug" };
+    let built_bin = target_dir
+        .join(profile)
+        .join(format!("ferrous-app{}", std::env::consts::EXE_SUFFIX));
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create output dir: {e}"))?;
+    }
+    fs::copy(&built_bin, output).map_err(|e| {
+        format!(
+            "failed to copy {} to {}: {e}",
+            built_bin.display(),
+            output.display()
+        )
+    })?;
+
+    Ok(())
+}
+
+fn build_webview_bundle(
+    target: &Path,
+    output: &Path,
+    opts: &BuildOptions,
+) -> Result<(), String> {
+    let temp = tempfile::Builder::new()
+        .prefix("ferrous-webview-build-")
+        .tempdir()
+        .map_err(|e| format!("failed to create temp dir: {e}"))?;
+
+    let target_str = target.to_string_lossy();
+    let is_url = target_str.starts_with("http://") || target_str.starts_with("https://");
+
+    let mut app_title = "Ferrous App".to_string();
+    let mut app_name = "ferrous-app".to_string();
+    let mut resolved_main = opts.main_script.clone();
+    let mut assets = Vec::new();
+
+    if !is_url {
+        let root = fs::canonicalize(target)
+            .map_err(|e| format!("failed to resolve {}: {e}", target.display()))?;
+        if !root.is_dir() {
+            return Err(format!("{} is not a directory", root.display()));
+        }
+
+        if opts.electron {
+            let pkg_path = root.join("package.json");
+            if pkg_path.is_file() {
+                let raw = fs::read_to_string(&pkg_path)
+                    .map_err(|e| format!("failed to read {}: {e}", pkg_path.display()))?;
+                let val: serde_json::Value = serde_json::from_str(&raw)
+                    .map_err(|e| format!("failed to parse {}: {e}", pkg_path.display()))?;
+                if let Some(n) = val.get("name").and_then(|v| v.as_str())
+                    && !n.trim().is_empty()
+                {
+                    app_name = n.to_string();
+                }
+                app_title = val
+                    .get("productName")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&app_name)
+                    .to_string();
+                if resolved_main.is_none() {
+                    let main_rel = val
+                        .get("main")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("main.js");
+                    let cand = root.join(main_rel);
+                    if cand.is_file() {
+                        resolved_main = Some(cand);
+                    }
+                }
+            }
+        }
+
+        collect_files(&root, &root, &mut assets)?;
+        assets.sort_by(|a, b| a.0.cmp(&b.0));
+    } else if let Ok(parsed) = url::Url::parse(&target_str)
+        && let Some(host) = parsed.host_str()
+    {
+        app_title = host.to_string();
+    }
+
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("crates"))
+        .ok_or_else(|| "failed to locate crates directory".to_string())?;
+    let web_runtime_dir = fs::canonicalize(crates_dir.join("web-runtime"))
+        .map_err(|e| format!("failed to canonicalize web-runtime: {e}"))?;
+    let webview_host_dir = fs::canonicalize(crates_dir.join("webview-host"))
+        .map_err(|e| format!("failed to canonicalize webview-host: {e}"))?;
+    let electron_compat_dir = fs::canonicalize(crates_dir.join("electron-compat"))
+        .map_err(|e| format!("failed to canonicalize electron-compat: {e}"))?;
+
+    let extra_dep = if opts.electron {
+        format!(
+            "ferrous-electron-compat = {{ path = {:?} }}\n",
+            electron_compat_dir.display().to_string()
+        )
+    } else {
+        String::new()
+    };
+
+    let cargo_toml = format!(
+        r#"[package]
+name = "ferrous-app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ferrous-web-runtime = {{ path = {:?} }}
+ferrous-webview-host = {{ path = {:?} }}
+{extra_dep}"#,
+        web_runtime_dir.display().to_string(),
+        webview_host_dir.display().to_string(),
+    );
+    fs::write(temp.path().join("Cargo.toml"), cargo_toml)
+        .map_err(|e| format!("write Cargo.toml: {e}"))?;
+
+    let mut assets_code = String::new();
+    for (vpath, disk_path) in &assets {
+        assets_code.push_str(&format!(
+            "        ({:?}, include_bytes!({:?}) as &[u8]),\n",
+            vpath,
+            disk_path.display().to_string()
+        ));
+    }
+
+    let main_script_expr = match resolved_main {
+        Some(ref p) => {
+            let abs = fs::canonicalize(p)
+                .map_err(|e| format!("failed to resolve main script {}: {e}", p.display()))?;
+            let is_mod = abs.extension().is_some_and(|e| e == "mjs");
+            let origin = abs
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "main.js".to_string());
+            format!(
+                "Some((include_str!({:?}).to_string(), {:?}.to_string(), {}))",
+                abs.display().to_string(),
+                origin,
+                is_mod
+            )
+        }
+        None => "None".to_string(),
+    };
+
+    let preload_expr = match (opts.electron, &opts.preload_script) {
+        (true, Some(p)) => {
+            let abs = fs::canonicalize(p)
+                .map_err(|e| format!("failed to resolve preload script {}: {e}", p.display()))?;
+            format!(
+                "Some(format!(\"{{}}\\n{{}}\", ferrous_electron_compat::ELECTRON_PRELOAD_JS, include_str!({:?})))",
+                abs.display().to_string()
+            )
+        }
+        (true, None) => {
+            "Some(ferrous_electron_compat::ELECTRON_PRELOAD_JS.to_string())".to_string()
+        }
+        (false, Some(p)) => {
+            let abs = fs::canonicalize(p)
+                .map_err(|e| format!("failed to resolve preload script {}: {e}", p.display()))?;
+            format!("Some(include_str!({:?}).to_string())", abs.display().to_string())
+        }
+        (false, None) => "None".to_string(),
+    };
+
+    let target_expr = if is_url {
+        format!("WebViewTarget::Url({:?}.to_string())", target_str.as_ref())
+    } else {
+        "WebViewTarget::VirtualApp".to_string()
+    };
+
+    let runtime_hook_expr = if opts.electron {
+        let renderer_url = if is_url {
+            target_str.to_string()
+        } else {
+            "ferrous://localhost/index.html".to_string()
+        };
+        format!(
+            r#"Some(Box::new(move |runtime, proxy| {{
+        let data_dir = std::env::temp_dir().join("ferrous-electron-data");
+        if let Err(err) = ferrous_electron_compat::install_electron_main(
+            runtime,
+            Some(proxy),
+            Some(&data_dir),
+            {:?},
+            {:?},
+        ) {{
+            eprintln!("ferrous-app: electron-compat init error: {{err}}");
+        }}
+    }}))"#,
+            app_name, renderer_url
+        )
+    } else {
+        "None".to_string()
+    };
+
+    let main_rs = format!(
+        r#"use std::process::ExitCode;
+use ferrous_web_runtime::VirtualFs;
+use ferrous_webview_host::{{WebViewConfig, WebViewTarget, run_webview}};
+
+static ASSETS: &[(&str, &[u8])] = &[
+{assets_code}];
+
+fn main() -> ExitCode {{
+    let vfs = VirtualFs::new();
+    for (path, bytes) in ASSETS {{
+        vfs.insert(path, bytes.to_vec());
+    }}
+
+    let storage_dir = std::env::temp_dir().join("ferrous-webview-profile");
+    let config = WebViewConfig {{
+        title: {:?}.to_string(),
+        width: 1200,
+        height: 800,
+        target: {target_expr},
+        vfs: Some(vfs),
+        main_script: {main_script_expr},
+        preload_js: {preload_expr},
+        storage_dir: Some(storage_dir),
+        devtools: {},
+        runtime_hook: {runtime_hook_expr},
+    }};
+
+    if let Err(err) = run_webview(config) {{
+        eprintln!("ferrous-app: webview error: {{err}}");
+        return ExitCode::FAILURE;
+    }}
+    ExitCode::SUCCESS
+}}
+"#,
+        app_title, opts.devtools
+    );
+
+    fs::create_dir_all(temp.path().join("src"))
+        .map_err(|e| format!("mkdir src: {e}"))?;
+    fs::write(temp.path().join("src/main.rs"), main_rs)
+        .map_err(|e| format!("write main.rs: {e}"))?;
+
+    let workspace_root = web_runtime_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or_else(|| "failed to locate workspace root".to_string())?;
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root.join("target"));
+    let lock_src = workspace_root.join("Cargo.lock");
+    if lock_src.is_file() {
+        let _ = fs::copy(&lock_src, temp.path().join("Cargo.lock"));
+    }
+
+    let mut cmd = Command::new("cargo");
+    cmd.arg("build")
+        .arg("--manifest-path")
+        .arg(temp.path().join("Cargo.toml"))
+        .env("CARGO_TARGET_DIR", &target_dir);
+    if opts.release {
+        cmd.arg("--release");
+    }
+
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to invoke cargo build: {e}"))?;
+    if !status.success() {
+        return Err(format!("cargo build failed with status {status}"));
+    }
+
+    let profile = if opts.release { "release" } else { "debug" };
     let built_bin = target_dir
         .join(profile)
         .join(format!("ferrous-app{}", std::env::consts::EXE_SUFFIX));

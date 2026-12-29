@@ -9,6 +9,7 @@ pub mod abort;
 pub mod crypto;
 pub mod dom_bridge;
 pub mod event_loop;
+pub mod ferrous_ipc;
 pub mod fetch;
 pub mod m7_apis;
 pub mod performance;
@@ -27,8 +28,10 @@ use dom_bridge::SharedDocument;
 use event_loop::{TokioJobExecutor, WebHostHooks};
 use ferricjs::{Context, evaluate_module, evaluate_script, host::HostModuleLoader, run_jobs};
 use ferrous_dom_engine::Document;
+use ferrous_ipc::{EmitCallback, SharedIpcEmitter};
 use fetch::SharedCookieJar;
-use virtual_fs::{VirtualFs, VirtualModuleLoader};
+use virtual_fs::VirtualModuleLoader;
+pub use virtual_fs::VirtualFs;
 
 /// Isolated web-host JavaScript runtime backed by FerricJS, Tokio, and `ferrous-dom-engine`.
 pub struct WebRuntime {
@@ -38,6 +41,7 @@ pub struct WebRuntime {
     executor: Rc<TokioJobExecutor>,
     vfs: Option<VirtualFs>,
     doc: SharedDocument,
+    ipc_emitter: SharedIpcEmitter,
 }
 
 impl WebRuntime {
@@ -63,6 +67,7 @@ impl WebRuntime {
         let hooks = Rc::new(WebHostHooks::default());
         let doc = SharedDocument(Rc::new(RefCell::new(Document::new("Ferrous"))));
         let cookies = SharedCookieJar(Rc::new(RefCell::new(BTreeMap::new())));
+        let ipc_emitter = SharedIpcEmitter::default();
 
         let mut builder = Context::builder()
             .job_executor(executor.clone())
@@ -96,6 +101,7 @@ impl WebRuntime {
         fetch::register(&mut context, vfs.clone(), base_origin, cookies)?;
         websocket::register(&mut context)?;
         wasm::register(&mut context)?;
+        ferrous_ipc::register(&mut context, ipc_emitter.clone())?;
         service_worker_and_cookies::register(&mut context)?;
 
         Ok(Self {
@@ -104,6 +110,7 @@ impl WebRuntime {
             executor,
             vfs,
             doc,
+            ipc_emitter,
         })
     }
 
@@ -259,6 +266,28 @@ impl WebRuntime {
             return Err(rejection);
         }
         Ok(())
+    }
+
+    /// Set the callback invoked when main-process JS calls `ferrous.emit(event, payload)`.
+    pub fn set_ipc_emitter(&mut self, cb: EmitCallback) {
+        *self.ipc_emitter.0.borrow_mut() = Some(cb);
+    }
+
+    /// Invoke a `ferrous.handle(method, fn)` handler and return the JSON result.
+    pub fn invoke_ipc_handler(&mut self, method: &str, payload_json: &str) -> Result<String, String> {
+        let hooks = self.hooks.clone();
+        ferrous_ipc::dispatch_ipc_invoke(
+            &mut self.context,
+            &mut |ctx| {
+                run_jobs(ctx)?;
+                if let Some(rejection) = hooks.take_unhandled_rejection(ctx) {
+                    return Err(rejection);
+                }
+                Ok(())
+            },
+            method,
+            payload_json,
+        )
     }
 
     /// Access the underlying FerricJS/Boa context for registering additional Web APIs.

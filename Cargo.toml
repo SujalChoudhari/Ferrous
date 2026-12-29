@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/web-runtime",
     "crates/dom-engine",
+    "crates/webview-host",
+    "crates/electron-compat",
     "crates/packager",
 ]
 
