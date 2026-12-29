@@ -268,6 +268,20 @@ impl DomTree {
     }
 
     pub fn matches_selector(&self, id: NodeId, selector: &str) -> bool {
+        // Support comma-separated selector lists (e.g. `script,link[data-async-css="1"]`)
+        for branch in selector.split(',') {
+            let trimmed = branch.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if self.matches_selector_branch(id, trimmed) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn matches_selector_branch(&self, id: NodeId, selector: &str) -> bool {
         let parts: Vec<&str> = selector.split_whitespace().collect();
         if parts.is_empty() {
             return false;
@@ -277,6 +291,9 @@ impl DomTree {
         }
         let mut cur = self.nodes.get(&id).and_then(|n| n.parent);
         for &anc_sel in parts[..parts.len() - 1].iter().rev() {
+            if anc_sel == ">" {
+                continue;
+            }
             let mut matched = false;
             while let Some(pid) = cur {
                 if self.matches_simple(pid, anc_sel) {
@@ -309,48 +326,101 @@ impl DomTree {
         if sel == ">" {
             return true;
         }
-        // Support tag#id.class1.class2
-        let mut rest = sel;
-        let mut tag_part = None;
-        let mut id_part = None;
-        let mut class_parts = Vec::new();
-
-        if let Some(idx) = rest.find(['#', '.']) {
-            if idx > 0 {
-                tag_part = Some(&rest[..idx]);
-            }
-            rest = &rest[idx..];
-        } else {
-            tag_part = Some(rest);
-            rest = "";
+        // Support tag#id.class[attr][attr="val"]:not(...)
+        let bytes = sel.as_bytes();
+        let mut i = 0usize;
+        let mut tag_part: Option<&str> = None;
+        // Leading tag name
+        let start = i;
+        while i < bytes.len() && !matches!(bytes[i], b'#' | b'.' | b'[' | b':') {
+            i += 1;
         }
-
-        while !rest.is_empty() {
-            let kind = rest.as_bytes()[0];
-            let after = &rest[1..];
-            let next_idx = after.find(['#', '.']).unwrap_or(after.len());
-            let token = &after[..next_idx];
-            if kind == b'#' {
-                id_part = Some(token);
-            } else if kind == b'.' {
-                class_parts.push(token);
-            }
-            rest = &after[next_idx..];
+        if i > start {
+            tag_part = Some(&sel[start..i]);
         }
-
         if let Some(t) = tag_part
+            && t != "*"
             && !node.tag.eq_ignore_ascii_case(t)
         {
             return false;
         }
-        if let Some(target_id) = id_part
-            && node.attrs.get("id").map(String::as_str) != Some(target_id)
-        {
-            return false;
-        }
-        for cls in class_parts {
-            if !node.classes.iter().any(|c| c == cls) {
-                return false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'#' => {
+                    i += 1;
+                    let s = i;
+                    while i < bytes.len() && !matches!(bytes[i], b'#' | b'.' | b'[' | b':') {
+                        i += 1;
+                    }
+                    let target_id = &sel[s..i];
+                    if node.attrs.get("id").map(String::as_str) != Some(target_id) {
+                        return false;
+                    }
+                }
+                b'.' => {
+                    i += 1;
+                    let s = i;
+                    while i < bytes.len() && !matches!(bytes[i], b'#' | b'.' | b'[' | b':') {
+                        i += 1;
+                    }
+                    let cls = &sel[s..i];
+                    if !node.classes.iter().any(|c| c == cls) {
+                        return false;
+                    }
+                }
+                b'[' => {
+                    i += 1;
+                    let Some(rel_end) = sel[i..].find(']') else {
+                        return false;
+                    };
+                    let inside = sel[i..i + rel_end].trim();
+                    i += rel_end + 1;
+                    if let Some((k, raw_v)) = inside.split_once('=') {
+                        let key = k.trim();
+                        let val = raw_v.trim().trim_matches('"').trim_matches('\'');
+                        if node.attrs.get(key).map(String::as_str) != Some(val) {
+                            return false;
+                        }
+                    } else if !node.attrs.contains_key(inside) {
+                        return false;
+                    }
+                }
+                b':' => {
+                    i += 1;
+                    if let Some(rest) = sel[i..].strip_prefix("not(") {
+                        let mut depth = 1usize;
+                        let mut j = 0usize;
+                        for (idx, ch) in rest.char_indices() {
+                            if ch == '(' {
+                                depth += 1;
+                            } else if ch == ')' {
+                                depth -= 1;
+                                if depth == 0 {
+                                    j = idx;
+                                    break;
+                                }
+                            }
+                        }
+                        let inner = rest[..j].trim();
+                        if self.matches_simple(id, inner) {
+                            return false;
+                        }
+                        i += 4 + j + 1;
+                    } else if sel[i..].starts_with("root") {
+                        if node.tag != "html" {
+                            return false;
+                        }
+                        i += 4;
+                    } else {
+                        // Skip unknown pseudo-class token conservatively
+                        while i < bytes.len() && !matches!(bytes[i], b'#' | b'.' | b'[' | b':') {
+                            i += 1;
+                        }
+                    }
+                }
+                _ => {
+                    i += 1;
+                }
             }
         }
         true

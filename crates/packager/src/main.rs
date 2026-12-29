@@ -1,3 +1,4 @@
+mod aot_bundler;
 mod bundler;
 
 use std::{fs, path::PathBuf, process::ExitCode};
@@ -56,6 +57,12 @@ enum Command {
         /// Package an Electron application directory (implies --webview and Electron compat)
         #[arg(long)]
         electron: bool,
+        /// AOT-compile static JS via FerricJS into native Rust machine code + FerricVM (zero Boa / zero V8 app JS)
+        #[arg(long)]
+        aot: bool,
+        /// Use dumb zero-app-JS WebView2 DOM-patch painter (with --aot)
+        #[arg(long)]
+        webview_paint: bool,
     },
 }
 
@@ -142,7 +149,22 @@ fn main() -> ExitCode {
             main,
             preload,
             electron,
+            aot,
+            webview_paint,
         } => {
+            if aot {
+                let opts = aot_bundler::AotBuildOptions {
+                    release: !debug,
+                    webview_paint,
+                    devtools,
+                };
+                if let Err(err) = aot_bundler::build_aot_bundle(&dir, &output, &opts) {
+                    eprintln!("ferrous build --aot: {err}");
+                    return ExitCode::FAILURE;
+                }
+                println!("Built FerricJS AOT+FerricVM binary: {}", output.display());
+                return ExitCode::SUCCESS;
+            }
             let opts = bundler::BuildOptions {
                 release: !debug,
                 webview: webview || devtools || electron,

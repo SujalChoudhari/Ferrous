@@ -1,0 +1,250 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ferrous</title>
+</head>
+<body>
+<script>
+// ZERO application JS lives here. This 90-line receiver ONLY applies DOM patches
+// emitted by the native FerricJS AOT + FerricVM binary and forwards UI events back.
+(function () {
+  const nodes = new Map();
+  nodes.set(1, document);
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const svgTags = new Set([
+    "svg","path","circle","rect","line","polyline","polygon","ellipse","g","defs",
+    "lineargradient","radialgradient","stop","clippath","mask","use","text","tspan",
+    "filter","fegaussianblur","feoffset","feblend","fecolormatrix"
+  ]);
+  const selfTags = new Set(["html", "head", "body"]);
+
+  function isInSvg(parent) {
+    if (!parent) return false;
+    if (parent.namespaceURI === SVG_NS) return true;
+    return parent.tagName && parent.tagName.toLowerCase() === "svg";
+  }
+
+  function applyPatch(p) {
+    if (!p || !p.op) return;
+    switch (p.op) {
+      case "resetTree": {
+        // Hydrate exact 1:1 node-ID map from Rust DomTree snapshot (zero <script> / on* attrs!)
+        nodes.clear();
+        nodes.set(1, document);
+        function buildNode(n, inSvg) {
+          if (!n) return null;
+          if (n.kind === "text") {
+            const t = document.createTextNode(String(n.text || ""));
+            nodes.set(n.id, t);
+            return t;
+          }
+          if (n.kind === "comment") {
+            const c = document.createComment(String(n.text || ""));
+            nodes.set(n.id, c);
+            return c;
+          }
+          const tag = String(n.tag || "div");
+          const low = tag.toLowerCase();
+          if (low === "script") {
+            const stub = document.createComment("ferrous-script:" + n.id);
+            nodes.set(n.id, stub);
+            return stub;
+          }
+          let el;
+          if (n.id === p.htmlId) {
+            el = document.documentElement;
+            while (el.attributes.length > 0) el.removeAttribute(el.attributes[0].name);
+          } else if (n.id === p.headId) {
+            el = document.head;
+            while (el.attributes.length > 0) el.removeAttribute(el.attributes[0].name);
+            el.innerHTML = "";
+          } else if (n.id === p.bodyId) {
+            el = document.body;
+            while (el.attributes.length > 0) el.removeAttribute(el.attributes[0].name);
+            el.innerHTML = "";
+          } else {
+            const svg = inSvg || svgTags.has(low);
+            el = svg
+              ? document.createElementNS(SVG_NS, tag)
+              : document.createElement(tag);
+          }
+          if (el.dataset) el.dataset.ferrousId = String(n.id);
+          if (n.attrs) {
+            for (const [k, v] of Object.entries(n.attrs)) {
+              const kl = k.toLowerCase();
+              if (kl.startsWith("on")) continue;
+              if (low === "link" && kl === "crossorigin") continue;
+              try { el.setAttribute(k, String(v ?? "")); } catch (_) {}
+            }
+          }
+          nodes.set(n.id, el);
+          const childInSvg = inSvg || low === "svg";
+          if (Array.isArray(n.children)) {
+            for (let i = 0; i < n.children.length; i++) {
+              const ch = buildNode(n.children[i], childInSvg);
+              if (ch && ch !== el && ch !== document.head && ch !== document.body && ch !== document.documentElement) {
+                el.appendChild(ch);
+              }
+            }
+          }
+          return el;
+        }
+        if (p.htmlId) nodes.set(p.htmlId, document.documentElement);
+        if (p.headId) nodes.set(p.headId, document.head);
+        if (p.bodyId) nodes.set(p.bodyId, document.body);
+        if (p.tree && Array.isArray(p.tree.children)) {
+          for (const ch of p.tree.children) buildNode(ch, false);
+        }
+        break;
+      }
+      case "resetHtml": {
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(p.html || "", "text/html");
+        doc.querySelectorAll("script").forEach(s => s.remove());
+        if (doc.head) document.head.innerHTML = doc.head.innerHTML;
+        if (doc.body) {
+          document.body.className = doc.body.className || "";
+          document.body.innerHTML = doc.body.innerHTML;
+        }
+        if (doc.title) document.title = doc.title;
+        nodes.set(p.htmlId || 2, document.documentElement);
+        nodes.set(p.headId || 3, document.head);
+        nodes.set(p.bodyId || 4, document.body);
+        break;
+      }
+      case "title":
+        document.title = String(p.value || "");
+        break;
+      case "create": {
+        const tag = String(p.tag || "div");
+        const low = tag.toLowerCase();
+        if (low === "script") {
+          // Never execute app scripts in WebView2!
+          const stub = document.createComment("ferrous-script:" + p.id);
+          nodes.set(p.id, stub);
+          break;
+        }
+        const el = (p.ns === SVG_NS || svgTags.has(low))
+          ? document.createElementNS(SVG_NS, tag)
+          : document.createElement(tag);
+        el.dataset.ferrousId = String(p.id);
+        nodes.set(p.id, el);
+        break;
+      }
+      case "createText":
+        nodes.set(p.id, document.createTextNode(String(p.text || "")));
+        break;
+      case "createComment":
+        nodes.set(p.id, document.createComment(String(p.text || "")));
+        break;
+      case "append": {
+        const parent = nodes.get(p.parent);
+        const child = nodes.get(p.child);
+        if (parent && child && child !== parent) {
+          if (selfTags.has((child.tagName || "").toLowerCase())) break;
+          parent.appendChild(child);
+        }
+        break;
+      }
+      case "insertBefore": {
+        const parent = nodes.get(p.parent);
+        const child = nodes.get(p.child);
+        const ref = p.ref ? nodes.get(p.ref) : null;
+        if (parent && child) parent.insertBefore(child, ref || null);
+        break;
+      }
+      case "remove": {
+        const child = nodes.get(p.child);
+        if (child && child.parentNode) child.parentNode.removeChild(child);
+        break;
+      }
+      case "attr": {
+        const el = nodes.get(p.id);
+        if (el && el.setAttribute) {
+          const k = String(p.name || "");
+          if (k.toLowerCase().startsWith("on")) break; // no inline JS in WebView2
+          try { el.setAttribute(k, String(p.value ?? "")); } catch (_) {}
+        }
+        break;
+      }
+      case "rmAttr": {
+        const el = nodes.get(p.id);
+        if (el && el.removeAttribute) el.removeAttribute(String(p.name || ""));
+        break;
+      }
+      case "text": {
+        const n = nodes.get(p.id);
+        if (n) n.textContent = String(p.text ?? "");
+        break;
+      }
+      case "innerHTML": {
+        const el = nodes.get(p.id);
+        if (el && "innerHTML" in el) {
+          const clean = String(p.html ?? "").replace(/<script\b[\s\S]*?<\/script>/gi, "");
+          el.innerHTML = clean;
+        }
+        break;
+      }
+      case "css": {
+        const st = document.createElement("style");
+        st.textContent = String(p.css || "");
+        document.head.appendChild(st);
+        break;
+      }
+    }
+  }
+
+  window.onerror = function (msg, src, line) {
+    try {
+      window.ipc.postMessage(JSON.stringify({ kind: "painter_err", msg: msg + " @" + line }));
+    } catch (_) {}
+  };
+  window.__ferrousApplyPatches = function (batch) {
+    if (!Array.isArray(batch)) return;
+    for (let i = 0; i < batch.length; i++) {
+      try {
+        applyPatch(batch[i]);
+      } catch (e) {
+        try {
+          window.ipc.postMessage(JSON.stringify({ kind: "painter_err", msg: (batch[i] && batch[i].op) + ": " + String(e) }));
+        } catch (_) {}
+      }
+    }
+  };
+
+  function sendEvent(type, ev) {
+    const t = ev.target && ev.target.closest ? ev.target.closest("[data-ferrous-id]") : null;
+    const id = t ? Number(t.dataset.ferrousId) : 0;
+    try {
+      window.ipc.postMessage(JSON.stringify({
+        kind: "ui_event",
+        type,
+        targetId: id,
+        key: ev.key || "",
+        value: (ev.target && "value" in ev.target) ? String(ev.target.value) : "",
+        x: ev.clientX || 0,
+        y: ev.clientY || 0,
+      }));
+    } catch (_) {}
+  }
+  document.addEventListener("click", (e) => sendEvent("click", e), true);
+  document.addEventListener("input", (e) => sendEvent("input", e), true);
+  document.addEventListener("keydown", (e) => sendEvent("keydown", e), true);
+  window.addEventListener("resize", () => {
+    try {
+      window.ipc.postMessage(JSON.stringify({
+        kind: "resize",
+        width: window.innerWidth,
+        height: window.innerHeight,
+      }));
+    } catch (_) {}
+  });
+  try {
+    window.ipc.postMessage(JSON.stringify({ kind: "ready" }));
+  } catch (_) {}
+})();
+</script>
+</body>
+</html>
