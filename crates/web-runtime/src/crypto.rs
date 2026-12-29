@@ -24,7 +24,7 @@ use p256::{
 };
 use ring::{
     aead::{AES_128_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
-    digest, hkdf, hmac, pbkdf2,
+    agreement, digest, hkdf, hmac, pbkdf2,
     rand::{SecureRandom, SystemRandom},
     signature::{
         ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, ED25519, EcdsaKeyPair,
@@ -42,6 +42,7 @@ enum KeyMaterial {
     },
     EcdhP256Private(P256SecretKey),
     EcdhP256Public(P256PublicKey),
+    X25519Public(Vec<u8>),
     EcdsaP256Private(Vec<u8>),
     EcdsaP256Public(Vec<u8>),
     Ed25519Private(Vec<u8>),
@@ -64,10 +65,13 @@ struct KeyStore {
     keys: HashMap<u64, StoredKey>,
 }
 
+type X25519Slot = Rc<RefCell<Option<agreement::EphemeralPrivateKey>>>;
+
 #[derive(Clone)]
 struct CryptoState {
     rng: SystemRandom,
     store: Rc<RefCell<KeyStore>>,
+    x25519_keys: Rc<RefCell<HashMap<u64, X25519Slot>>>,
 }
 
 impl Finalize for CryptoState {}
@@ -243,6 +247,36 @@ fn derive_bits_impl(
     let byte_len = length_bits / 8;
 
     match algo_name.to_ascii_uppercase().as_str() {
+        "X25519" => {
+            let priv_id = base_key_val
+                .as_object()
+                .and_then(|o| o.downcast_ref::<KeyHandle>().map(|h| h.0))
+                .ok_or_else(|| JsNativeError::typ().with_message("expected X25519 CryptoKey"))?;
+            let slot = st
+                .x25519_keys
+                .borrow()
+                .get(&priv_id)
+                .cloned()
+                .ok_or_else(|| JsNativeError::error().with_message("X25519 private key unavailable"))?;
+            let priv_key = slot
+                .borrow_mut()
+                .take()
+                .ok_or_else(|| JsNativeError::error().with_message("X25519 key already consumed"))?;
+            let algo_obj = algo_val.as_object().ok_or_else(|| {
+                JsNativeError::typ().with_message("X25519 requires public key in algorithm")
+            })?;
+            let pub_key_val = algo_obj.get(js_string!("public"), ctx)?;
+            let pub_key = get_key(&st.store, &pub_key_val)?;
+            let KeyMaterial::X25519Public(pub_bytes) = pub_key.material else {
+                return Err(JsNativeError::error().with_message("expected X25519 public key").into());
+            };
+            let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, &pub_bytes);
+            let shared = agreement::agree_ephemeral(priv_key, &peer, |secret| {
+                secret[..byte_len.min(secret.len())].to_vec()
+            })
+            .map_err(|_| JsNativeError::error().with_message("X25519 agreement failed"))?;
+            Ok(shared)
+        }
         "ECDH" => {
             let KeyMaterial::EcdhP256Private(priv_key) = base_key.material else {
                 return Err(JsNativeError::error()
@@ -338,6 +372,7 @@ pub fn register(context: &mut Context) -> JsResult<()> {
     let state = CryptoState {
         rng: SystemRandom::new(),
         store: Rc::new(RefCell::new(KeyStore::default())),
+        x25519_keys: Rc::new(RefCell::new(HashMap::new())),
     };
 
     let get_random_values = NativeFunction::from_copy_closure_with_captures(
@@ -411,6 +446,54 @@ pub fn register(context: &mut Context) -> JsResult<()> {
                 let usages = parse_usages(args.get_or_undefined(2), ctx)?;
 
                 match algo_name.to_ascii_uppercase().as_str() {
+                    "X25519" => {
+                        let priv_key = agreement::EphemeralPrivateKey::generate(
+                            &agreement::X25519,
+                            &st.rng,
+                        )
+                        .map_err(|_| JsNativeError::error().with_message("X25519 keygen failed"))?;
+                        let pub_bytes = priv_key
+                            .compute_public_key()
+                            .map_err(|_| JsNativeError::error().with_message("X25519 pubkey failed"))?
+                            .as_ref()
+                            .to_vec();
+                        let priv_js = insert_key(
+                            &st.store,
+                            StoredKey {
+                                material: KeyMaterial::X25519Public(pub_bytes.clone()),
+                                extractable,
+                                alg_name: "X25519".to_string(),
+                                usages: usages.clone(),
+                            },
+                            "private",
+                            ctx,
+                        )?;
+                        let priv_id = priv_js
+                            .as_object()
+                            .unwrap()
+                            .downcast_ref::<KeyHandle>()
+                            .unwrap()
+                            .0;
+                        st.x25519_keys
+                            .borrow_mut()
+                            .insert(priv_id, Rc::new(RefCell::new(Some(priv_key))));
+                        let pub_js = insert_key(
+                            &st.store,
+                            StoredKey {
+                                material: KeyMaterial::X25519Public(pub_bytes),
+                                extractable: true,
+                                alg_name: "X25519".to_string(),
+                                usages: Vec::new(),
+                            },
+                            "public",
+                            ctx,
+                        )?;
+                        let pair = ObjectInitializer::new(ctx)
+                            .property(js_string!("privateKey"), priv_js, Attribute::READONLY)
+                            .property(js_string!("publicKey"), pub_js, Attribute::READONLY)
+                            .build();
+                        Ok(pair.into())
+                    }
                     "AES-GCM" | "AES-CBC" => {
                         let length = algo_val
                             .as_object()
@@ -724,6 +807,7 @@ pub fn register(context: &mut Context) -> JsResult<()> {
                             .map_err(|_| JsNativeError::error().with_message("invalid P-256 PKCS#8 private key"))?;
                         (KeyMaterial::EcdhP256Private(sk), "private")
                     }
+                    ("raw", "X25519") => (KeyMaterial::X25519Public(raw), "public"),
                     ("raw", "ED25519") => (KeyMaterial::Ed25519Public(raw), "public"),
                     ("pkcs8", "ECDSA") => (KeyMaterial::EcdsaP256Private(raw), "private"),
                     ("pkcs8", "ED25519") => (KeyMaterial::Ed25519Private(raw), "private"),
@@ -809,6 +893,7 @@ pub fn register(context: &mut Context) -> JsResult<()> {
                     | ("raw", KeyMaterial::AesCbc(b))
                     | ("raw", KeyMaterial::Hmac { bytes: b, .. })
                     | ("raw", KeyMaterial::EcdsaP256Public(b))
+                    | ("raw", KeyMaterial::X25519Public(b))
                     | ("raw", KeyMaterial::Ed25519Public(b))
                     | ("pkcs8", KeyMaterial::EcdsaP256Private(b))
                     | ("pkcs8", KeyMaterial::Ed25519Private(b)) => b.clone(),

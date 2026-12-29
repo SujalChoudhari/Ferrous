@@ -119,3 +119,61 @@ fn large_multi_megabyte_minified_bundle_executes_cleanly() {
     let val = rt.eval_script(&big_js, Path::new("/bundle.min.js")).unwrap();
     assert!(val.as_number().is_some());
 }
+
+#[test]
+fn ferrous_build_supports_stylesheets_data_scripts_and_screenshot() {
+    let dist = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dist.path().join("app.css"),
+        "body { background-color: #ffffff; } #banner { width: 200px; height: 60px; background-color: #2563eb; }",
+    )
+    .unwrap();
+    std::fs::write(
+        dist.path().join("index.html"),
+        r#"<!doctype html>
+        <html>
+          <head>
+            <link rel="stylesheet" href="/app.css">
+            <script type="application/json">{"ignored": true}</script>
+            <script src="data:text/javascript;base64,Z2xvYmFsVGhpc19fZGF0YV9vaz0xOw=="></script>
+            <script>console.log("BOOT_OK");</script>
+          </head>
+          <body><div id="banner">Ferrous</div></body>
+        </html>"#,
+    )
+    .unwrap();
+
+    let out_dir = tempfile::tempdir().unwrap();
+    let bin_path = out_dir
+        .path()
+        .join(format!("shot-app{}", std::env::consts::EXE_SUFFIX));
+    let png_path = out_dir.path().join("out.png");
+
+    let build_out = Command::new(ferrous_bin())
+        .args([
+            "build",
+            "--debug",
+            dist.path().to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ferrous build");
+    assert!(
+        build_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+
+    let run_out = Command::new(&bin_path)
+        .args(["--screenshot", png_path.to_str().unwrap(), "--trace"])
+        .output()
+        .expect("run shot-app");
+    assert!(
+        run_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert!(png_path.is_file(), "expected screenshot PNG to be created");
+    assert!(std::fs::metadata(&png_path).unwrap().len() > 100);
+}

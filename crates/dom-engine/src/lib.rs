@@ -32,6 +32,7 @@ pub struct Document {
     pub extra_css: Vec<String>,
     cached_rules: Option<Vec<style::CssRule>>,
     pub last_layout: Option<LayoutResult>,
+    pub dirty: bool,
 }
 
 impl Default for Document {
@@ -62,7 +63,17 @@ impl Document {
             extra_css: Vec::new(),
             cached_rules: None,
             last_layout: None,
+            dirty: true,
         }
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn invalidate_styles(&mut self) {
+        self.cached_rules = None;
+        self.dirty = true;
     }
 
     /// Append an external stylesheet string loaded from VirtualFs or network.
@@ -70,6 +81,7 @@ impl Document {
         if !css.trim().is_empty() {
             self.extra_css.push(css.to_string());
             self.cached_rules = None;
+            self.dirty = true;
         }
     }
 
@@ -114,6 +126,7 @@ impl Document {
     pub fn register_image(&mut self, src: &str, bytes: &[u8]) -> Result<(), String> {
         let decoded = decode_image(bytes)?;
         self.images.insert(src.to_string(), decoded);
+        self.dirty = true;
         Ok(())
     }
 
@@ -157,6 +170,7 @@ impl Document {
             self.viewport_height,
         );
         self.last_layout = Some(layout);
+        self.dirty = false;
         pix.take()
     }
 

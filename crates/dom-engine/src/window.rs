@@ -29,6 +29,10 @@ pub trait WindowHost {
     fn on_click(&mut self, x: f32, y: f32);
     fn on_resize(&mut self, width: u32, height: u32);
     fn on_tick(&mut self);
+    fn is_dirty(&self) -> bool {
+        true
+    }
+    fn on_key(&mut self, _text: &str) {}
 }
 
 struct App<H: WindowHost> {
@@ -84,6 +88,17 @@ impl<H: WindowHost> ApplicationHandler for App<H> {
                     w.request_redraw();
                 }
             }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed
+                    && let Some(txt) = event.text.as_deref()
+                    && !txt.is_empty()
+                {
+                    self.host.on_key(txt);
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
             WindowEvent::RedrawRequested => {
                 self.host.on_tick();
                 let rgba = self.host.render_rgba(self.width, self.height);
@@ -107,6 +122,11 @@ impl<H: WindowHost> ApplicationHandler for App<H> {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.host.on_tick();
+        if self.host.is_dirty()
+            && let Some(w) = &self.window
+        {
+            w.request_redraw();
+        }
         event_loop.set_control_flow(ControlFlow::WaitUntil(
             Instant::now() + Duration::from_millis(250),
         ));

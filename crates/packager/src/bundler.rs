@@ -464,6 +464,12 @@ impl WindowHost for FerrousWindowHost {{
     fn on_tick(&mut self) {{
         let _ = self.runtime.drain_event_loop();
     }}
+    fn is_dirty(&self) -> bool {{
+        self.runtime.is_dirty()
+    }}
+    fn on_key(&mut self, text: &str) {{
+        let _ = self.runtime.dispatch_key(text);
+    }}
 }}
 
 fn run_entry(runtime: &mut WebRuntime, source: &str, path: &Path, is_module: bool) {{
@@ -492,6 +498,10 @@ fn run_entry(runtime: &mut WebRuntime, source: &str, path: &Path, is_module: boo
 
 fn main() -> ExitCode {{
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--trace") {{
+        // SAFETY: called at startup before spawning any worker threads.
+        unsafe {{ std::env::set_var("FERROUS_TRACE", "1"); }}
+    }}
     let screenshot_path = args
         .windows(2)
         .find(|w| w[0] == "--screenshot")

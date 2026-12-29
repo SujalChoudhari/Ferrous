@@ -97,7 +97,15 @@ pub fn register(
         |_, args, st, ctx| {
             let p = args.get_or_undefined(0).to_u32(ctx)? as NodeId;
             let c = args.get_or_undefined(1).to_u32(ctx)? as NodeId;
-            st.doc.0.borrow_mut().tree.append_child(p, c);
+            let mut doc = st.doc.0.borrow_mut();
+            doc.tree.append_child(p, c);
+            if doc.tree.nodes.get(&c).is_some_and(|n| n.tag == "style")
+                || doc.tree.nodes.get(&p).is_some_and(|n| n.tag == "style")
+            {
+                doc.invalidate_styles();
+            } else {
+                doc.mark_dirty();
+            }
             Ok(JsValue::undefined())
         },
         state.clone(),
@@ -112,7 +120,9 @@ pub fn register(
             } else {
                 Some(args.get_or_undefined(2).to_u32(ctx)? as NodeId)
             };
-            st.doc.0.borrow_mut().tree.insert_before(p, c, r);
+            let mut doc = st.doc.0.borrow_mut();
+            doc.tree.insert_before(p, c, r);
+            doc.mark_dirty();
             Ok(JsValue::undefined())
         },
         state.clone(),
@@ -122,7 +132,9 @@ pub fn register(
         |_, args, st, ctx| {
             let p = args.get_or_undefined(0).to_u32(ctx)? as NodeId;
             let c = args.get_or_undefined(1).to_u32(ctx)? as NodeId;
-            st.doc.0.borrow_mut().tree.remove_child(p, c);
+            let mut doc = st.doc.0.borrow_mut();
+            doc.tree.remove_child(p, c);
+            doc.mark_dirty();
             Ok(JsValue::undefined())
         },
         state.clone(),
@@ -136,12 +148,27 @@ pub fn register(
             {
                 let mut doc = st.doc.0.borrow_mut();
                 doc.tree.set_attribute(id, &k, &v);
+                doc.mark_dirty();
                 if k.eq_ignore_ascii_case("src")
                     && doc.tree.nodes.get(&id).is_some_and(|n| n.tag == "img")
-                    && let Some(vfs) = &st.vfs
-                    && let Some(bytes) = vfs.get(&v)
                 {
-                    let _ = doc.register_image(&v, &bytes);
+                    if let Some(data_rest) = v.strip_prefix("data:")
+                        && let Some((meta, payload)) = data_rest.split_once(',')
+                    {
+                        if meta.ends_with(";base64") {
+                            if let Ok(bytes) =
+                                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, payload)
+                            {
+                                let _ = doc.register_image(&v, &bytes);
+                            }
+                        } else {
+                            let _ = doc.register_image(&v, payload.as_bytes());
+                        }
+                    } else if let Some(vfs) = &st.vfs
+                        && let Some(bytes) = vfs.get(&v)
+                    {
+                        let _ = doc.register_image(&v, &bytes);
+                    }
                 }
             }
             Ok(JsValue::undefined())
@@ -184,7 +211,13 @@ pub fn register(
         |_, args, st, ctx| {
             let id = args.get_or_undefined(0).to_u32(ctx)? as NodeId;
             let txt = args.get_or_undefined(1).to_string(ctx)?.to_std_string_escaped();
-            st.doc.0.borrow_mut().tree.set_text_content(id, &txt);
+            let mut doc = st.doc.0.borrow_mut();
+            doc.tree.set_text_content(id, &txt);
+            if doc.tree.nodes.get(&id).is_some_and(|n| n.tag == "style") {
+                doc.invalidate_styles();
+            } else {
+                doc.mark_dirty();
+            }
             Ok(JsValue::undefined())
         },
         state.clone(),
@@ -194,7 +227,9 @@ pub fn register(
         |_, args, st, ctx| {
             let id = args.get_or_undefined(0).to_u32(ctx)? as NodeId;
             let html = args.get_or_undefined(1).to_string(ctx)?.to_std_string_escaped();
-            st.doc.0.borrow_mut().tree.set_inner_html(id, &html);
+            let mut doc = st.doc.0.borrow_mut();
+            doc.tree.set_inner_html(id, &html);
+            doc.invalidate_styles();
             Ok(JsValue::undefined())
         },
         state.clone(),
@@ -392,6 +427,34 @@ pub fn register(
     context.register_global_callable(js_string!("__ferrous_dom_set_title"), 1, set_title)?;
     context.register_global_callable(js_string!("__ferrous_canvas_op"), 6, canvas_op)?;
 
+    let eval_dynamic = NativeFunction::from_copy_closure(|_, args, ctx| {
+        let code = args.get_or_undefined(0).to_string(ctx)?.to_std_string_escaped();
+        let origin = args.get_or_undefined(1).to_string(ctx)?.to_std_string_escaped();
+        let is_module = args.get_or_undefined(2).to_boolean();
+        let path = std::path::Path::new(&origin);
+        if is_module {
+            let p = ferricjs::evaluate_module(ctx, &code, path)?;
+            Ok(p.into())
+        } else {
+            ferricjs::evaluate_script(ctx, &code, path)
+        }
+    });
+
+    let trace_enabled = std::env::var("FERROUS_TRACE").is_ok_and(|v| v == "1");
+    let trace_log = NativeFunction::from_copy_closure(|_, args, ctx| {
+        let msg = args.get_or_undefined(0).to_string(ctx)?.to_std_string_escaped();
+        eprintln!("[ferrous:trace] {msg}");
+        Ok(JsValue::undefined())
+    });
+
+    context.register_global_callable(js_string!("__ferrous_eval_dynamic"), 3, eval_dynamic)?;
+    context.register_global_callable(js_string!("__ferrous_trace_log"), 1, trace_log)?;
+    context.register_global_property(
+        js_string!("__ferrous_trace_enabled"),
+        trace_enabled,
+        Attribute::READONLY,
+    )?;
+
     context.eval(Source::from_bytes(DOM_JS))?;
     Ok(())
 }
@@ -400,6 +463,14 @@ const DOM_JS: &str = r##"
 (function (global) {
   global.window = global;
   global.self = global;
+
+  if (global.__ferrous_trace_enabled && global.console && typeof global.console.error === "function") {
+    const origErr = global.console.error.bind(global.console);
+    global.console.error = function (...args) {
+      global.__ferrous_trace_log("console.error: " + args.map(String).join(" "));
+      return origErr(...args);
+    };
+  }
 
   class Event {
     type;
@@ -582,15 +653,103 @@ const DOM_JS: &str = r##"
     }
 
     appendChild(child) {
+      if (child && child._isFragment) {
+        for (const fc of [...child._fragmentChildren]) {
+          this.appendChild(fc);
+        }
+        child._fragmentChildren = [];
+        return child;
+      }
       global.__ferrous_dom_append(this._id, child._id);
       notifyMutation({ type: "childList", target: this, addedNodes: [child], removedNodes: [] });
+      if (child && child.tagName === "SCRIPT") {
+        this._executeScriptElement(child);
+      }
       return child;
     }
 
+    _executeScriptElement(scriptEl) {
+      const ty = (scriptEl.getAttribute("type") || "").trim().toLowerCase();
+      if (ty === "application/json" || ty === "application/ld+json" || ty === "importmap") {
+        return;
+      }
+      const isModule = ty === "module";
+      const src = scriptEl.getAttribute("src");
+      if (src) {
+        if (global.__ferrous_trace_enabled) {
+          global.__ferrous_trace_log("dynamic <script> src=" + src);
+        }
+        global.fetch(src)
+          .then((r) => r.text())
+          .then((code) => {
+            global.__ferrous_eval_dynamic(code, src, isModule);
+            scriptEl.dispatchEvent(new Event("load"));
+          })
+          .catch((err) => {
+            if (global.__ferrous_trace_enabled) {
+              global.__ferrous_trace_log("dynamic <script> error: " + err);
+            }
+            scriptEl.dispatchEvent(new Event("error"));
+          });
+      } else {
+        const inlineCode = scriptEl.textContent;
+        if (inlineCode && inlineCode.trim()) {
+          try {
+            global.__ferrous_eval_dynamic(inlineCode, "/__dynamic_inline.js", isModule);
+            scriptEl.dispatchEvent(new Event("load"));
+          } catch (err) {
+            if (global.__ferrous_trace_enabled) {
+              global.__ferrous_trace_log("dynamic inline <script> error: " + err);
+            }
+            scriptEl.dispatchEvent(new Event("error"));
+          }
+        }
+      }
+    }
+
     insertBefore(newChild, refChild) {
+      if (newChild && newChild._isFragment) {
+        for (const fc of [...newChild._fragmentChildren]) {
+          this.insertBefore(fc, refChild);
+        }
+        newChild._fragmentChildren = [];
+        return newChild;
+      }
       global.__ferrous_dom_insert_before(this._id, newChild._id, refChild ? refChild._id : null);
       notifyMutation({ type: "childList", target: this, addedNodes: [newChild], removedNodes: [] });
+      if (newChild && newChild.tagName === "SCRIPT") {
+        this._executeScriptElement(newChild);
+      }
       return newChild;
+    }
+
+    replaceChild(newChild, oldChild) {
+      this.insertBefore(newChild, oldChild);
+      return this.removeChild(oldChild);
+    }
+
+    contains(other) {
+      let cur = other;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+
+    cloneNode(deep = false) {
+      if (this.nodeType === 3) {
+        return global.document.createTextNode(this.textContent);
+      }
+      const copy = global.document.createElement(this.tagName || "div");
+      if (this.id) copy.id = this.id;
+      if (this.className) copy.className = this.className;
+      if (deep) {
+        for (const ch of this.childNodes) {
+          copy.appendChild(ch.cloneNode(true));
+        }
+      }
+      return copy;
     }
 
     removeChild(child) {
@@ -635,6 +794,40 @@ const DOM_JS: &str = r##"
 
     get src() { return this.getAttribute("src") || ""; }
     set src(v) { this.setAttribute("src", String(v)); }
+
+    get hidden() { return this.hasAttribute("hidden"); }
+    set hidden(v) { if (v) this.setAttribute("hidden", ""); else this.removeAttribute("hidden"); }
+
+    get dataset() {
+      const el = this;
+      return new Proxy({}, {
+        get(_t, prop) {
+          const attr = "data-" + String(prop).replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
+          const val = el.getAttribute(attr);
+          return val === null ? undefined : val;
+        },
+        set(_t, prop, val) {
+          const attr = "data-" + String(prop).replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
+          el.setAttribute(attr, String(val));
+          return true;
+        },
+      });
+    }
+
+    matches(sel) {
+      const p = this.parentNode;
+      if (!p || !p.querySelectorAll) return false;
+      return p.querySelectorAll(sel).includes(this);
+    }
+
+    closest(sel) {
+      let cur = this;
+      while (cur && cur.nodeType === 1) {
+        if (cur.matches(sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
 
     get innerHTML() { return this.textContent; }
     set innerHTML(v) {
@@ -796,6 +989,30 @@ const DOM_JS: &str = r##"
       return wrapNode(global.__ferrous_dom_create_text(String(txt)));
     }
 
+    createComment(txt) {
+      return this.createTextNode("");
+    }
+
+    createDocumentFragment() {
+      return {
+        nodeType: 11,
+        _isFragment: true,
+        _fragmentChildren: [],
+        appendChild(c) { this._fragmentChildren.push(c); return c; },
+        get childNodes() { return this._fragmentChildren; },
+      };
+    }
+
+    createEvent(type) {
+      const ev = new Event(type);
+      ev.initEvent = function (t, bubbles = false, cancelable = false) {
+        this.type = String(t);
+        this.bubbles = Boolean(bubbles);
+        this.cancelable = Boolean(cancelable);
+      };
+      return ev;
+    }
+
     getElementById(id) {
       return this.querySelector("#" + id);
     }
@@ -940,11 +1157,32 @@ const DOM_JS: &str = r##"
     language: "en-US",
     languages: ["en-US", "en"],
     platform: "Linux x86_64",
+    hardwareConcurrency: 4,
+    connection: { effectiveType: "4g", downlink: 10, rtt: 50, saveData: false },
+    sendBeacon(url, data) {
+      global.fetch(url, { method: "POST", body: data }).catch(() => {});
+      return true;
+    },
     clipboard: {
       async writeText(t) { clipboardText = String(t); },
       async readText() { return clipboardText; },
     },
   };
+
+  global.matchMedia = function (query) {
+    return {
+      matches: false,
+      media: String(query),
+      onchange: null,
+      addListener() {},
+      removeListener() {},
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() { return true; },
+    };
+  };
+
+  global.scrollTo = function () {};
 
   global.location = {
     href: "https://ferrous.local/",

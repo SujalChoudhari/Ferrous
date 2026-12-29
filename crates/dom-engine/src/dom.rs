@@ -403,6 +403,11 @@ impl DomTree {
             style.display = DisplayMode::None;
             return style;
         }
+        // Inherit CSS custom properties (--*) from ancestors
+        if let Some(pid) = node.parent {
+            let parent_vars = self.collect_inherited_vars(pid, rules);
+            style.vars.extend(parent_vars);
+        }
         if node.tag == "button" {
             style.padding = [6.0, 12.0, 6.0, 12.0];
             style.background_color = Some([228, 228, 231, 255]);
@@ -530,6 +535,55 @@ impl DomTree {
                 self.collect_subtree_ids(ch, out);
             }
         }
+    }
+
+    fn collect_inherited_vars(&self, id: NodeId, rules: &[CssRule]) -> HashMap<String, String> {
+        let mut vars = HashMap::new();
+        let mut chain = Vec::new();
+        let mut cur = Some(id);
+        while let Some(nid) = cur {
+            chain.push(nid);
+            cur = self.nodes.get(&nid).and_then(|n| n.parent);
+        }
+        for nid in chain.into_iter().rev() {
+            for rule in rules {
+                if self.matches_selector(nid, &rule.selector) {
+                    for (k, v) in &rule.declarations {
+                        if k.starts_with("--") {
+                            vars.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(n) = self.nodes.get(&nid) {
+                for (k, v) in &n.inline_styles {
+                    if k.starts_with("--") {
+                        vars.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        vars
+    }
+
+    /// Serialize an element subtree (e.g. inline `<svg>`) back to XML/HTML.
+    pub fn serialize_element_xml(&self, id: NodeId) -> String {
+        let Some(node) = self.nodes.get(&id) else {
+            return String::new();
+        };
+        if node.kind == NodeKind::Text {
+            return node.text.clone();
+        }
+        let mut out = format!("<{}", node.tag);
+        for (k, v) in &node.attrs {
+            out.push_str(&format!(" {k}=\"{v}\""));
+        }
+        out.push('>');
+        for &ch in &node.children {
+            out.push_str(&self.serialize_element_xml(ch));
+        }
+        out.push_str(&format!("</{}>", node.tag));
+        out
     }
 }
 

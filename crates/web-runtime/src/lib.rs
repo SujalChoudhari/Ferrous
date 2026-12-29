@@ -172,6 +172,39 @@ impl WebRuntime {
         self.doc.0.borrow_mut().render_rgba()
     }
 
+    /// Returns `true` if the DOM or styles have changed since the last render.
+    pub fn is_dirty(&self) -> bool {
+        self.doc.0.borrow().dirty
+    }
+
+    /// Inject a CSS stylesheet (e.g. from `<link rel="stylesheet">`) into `<head>`.
+    pub fn inject_stylesheet(&mut self, css: &str) {
+        self.doc.0.borrow_mut().add_stylesheet(css);
+    }
+
+    /// Handle keyboard text input on the currently focused `<input>` element.
+    pub fn dispatch_key(&mut self, text: &str) -> JsResult<()> {
+        let script = format!(
+            r#"(function(){{
+                var ae = document.activeElement;
+                if (!ae) return;
+                var k = {text:?};
+                ae.dispatchEvent(new KeyboardEvent("keydown", {{ key: k }}));
+                if (ae.tagName === "INPUT") {{
+                    if (k === "\b" || k === "\u0008") {{
+                        ae.value = ae.value.slice(0, -1);
+                    }} else if (k !== "\r" && k !== "\n") {{
+                        ae.value = ae.value + k;
+                    }}
+                    ae.dispatchEvent(new InputEvent("input", {{ data: k }}));
+                }}
+                ae.dispatchEvent(new KeyboardEvent("keyup", {{ key: k }}));
+            }})()"#
+        );
+        evaluate_script(&mut self.context, &script, Path::new("/__host_key.js"))?;
+        self.drain_event_loop()
+    }
+
     /// Hit-test `(x, y)` in the current layout and dispatch a bubbling DOM `click` event.
     pub fn dispatch_click_at(&mut self, x: f32, y: f32) -> JsResult<()> {
         let hit = self.doc.0.borrow_mut().hit_test(x, y);
