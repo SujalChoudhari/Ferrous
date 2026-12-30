@@ -1,45 +1,46 @@
 # Implemented Web APIs
 
-Each module in `crates/web-runtime/src/` implements a slice of the browser platform on top of `ferricjs` (`boa_engine`).
+Ferrous has two native web host surfaces:
+1. **AOT + FerricVM host** (`crates/packager/templates/aot_web_host/`) — used by `ferrous build --aot`. Runs directly over `ferric_rt::runtime` & `ferric_rt::ferric_vm` (**zero Boa, zero V8 executing app JS**).
+2. **Legacy WebRuntime host** (`crates/web-runtime/src/`) — used by `ferrous run` and non-`--aot` builds.
 
-## Event Loop & Core Globals
-- **`event_loop.rs`**: `TokioJobExecutor` + `WebHostHooks` (microtask draining, timer scheduling, unhandled promise rejection tracking).
-- **`boa_wintertc` + `boa_runtime`** (wired in `lib.rs`): `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`, `queueMicrotask`, `console`, `TextEncoder`, `TextDecoder`, `URL`, `atob`, `btoa`, `structuredClone`.
-- **`performance.rs`**: Monotonic `performance.now()` in milliseconds.
-- **`url_search_params.rs`**: `URLSearchParams` and live `URL.prototype.searchParams`.
-- **`abort.rs`**: `AbortController`, `AbortSignal` (`abort()`, `timeout()`, `any()`, `throwIfAborted()`).
+---
 
-## Networking & Cookies
-- **`fetch.rs`**: Async `fetch(input, init?)` using `reqwest` (`rustls-tls`).
-  - Checks `VirtualFs` first for `/...`, `blob:...`, and `ferrous.local` URLs.
-  - Falls back to `base_origin` when built from a live URL (`ferrous build https://...`).
-  - Attaches and stores cookies via a shared `CookieJar` (`Set-Cookie` -> `Cookie`).
-  - Supports `AbortSignal` cancellation and `response.body` (`ReadableStream`).
-- **`websocket.rs`**: `WebSocket(url)` (`ws://` and `wss://`) using `tokio-tungstenite`.
-  - Runs network I/O on `tokio::task::spawn_local` and pumps `open`, `message` (UTF-8 text & binary `ArrayBuffer`), `error`, and `close` events into JS so microtasks drain between frames.
+## AOT + FerricVM Host (`--aot`)
 
-## Web Crypto
-- **`crypto.rs`**:
-  - `crypto.getRandomValues` & `crypto.randomUUID` (`ring::rand::SystemRandom`).
-  - `crypto.subtle`:
-    - `digest`: `SHA-1`, `SHA-256`, `SHA-384`, `SHA-512` (`ring`).
-    - `encrypt` / `decrypt`: `AES-GCM` (`ring`) and `AES-CBC` (`aes` + `cbc`).
-    - `sign` / `verify`: `HMAC`, `ECDSA` (P-256), `Ed25519` (`ring`).
-    - `deriveBits` / `deriveKey`: reusable `ECDH` P-256 (`p256`), `HKDF`, `PBKDF2`.
-    - `importKey` / `exportKey`: `raw`, `spki`, `pkcs8`, `jwk`.
+### Core DOM & Event Loop (`web_host.rs`)
+- Live DOM tree backed by `ferrous-dom-engine` with 1:1 `resetTree` node IDs and incremental `{op, ...}` JSON DOM-patch IPC.
+- Live accessors: `document.body`, `document.head`, `document.documentElement`, `document.cookie`, `nodeValue`, `localName`, `namespaceURI`, `ownerDocument`, `parentNode`, `parentElement`, `firstChild`, `lastChild`, `nextSibling`, `previousSibling`, `children`, `childNodes`, `style`.
+- `DocumentFragment` (`nodeType: 11`) flattening and cleanup in `appendChild`/`insertBefore`.
+- CamelCase `dataset` hydration + `setAttribute` sync.
+- Real `MessageChannel` (`port1`/`port2`) dispatching `onmessage` & `addEventListener("message")` via 0 ms timers (used by React 19 `JSScheduler` and Meta `ImmediateImplementation`).
+- ~100 standard DOM/CSS/Event/Web constructors with `.prototype` (including `HTMLIFrameElement`, `HTMLTextAreaElement`, `ShadowRoot`, `CSS.supports`, `CSS.escape`).
+- `URL`, `URLSearchParams`, `matchMedia`, `getComputedStyle`, `requestAnimationFrame`, `requestIdleCallback`, `MutationObserver`, `ResizeObserver`, `IntersectionObserver`, `AbortController`, `document.hasFocus()`.
+- `CanvasRenderingContext2D`: emits batched `{op: "canvas2d"}` patches (`fillStyle`, `strokeStyle`, `lineWidth`, `fillRect`, `strokeRect`, `clearRect`, paths, transforms) plus `canvas.width`/`height` accessors.
+- `obj_set` writes properties onto `Value::Function` and `Value::Array` as well as `Value::Object` (e.g., `WebSocket.OPEN`, `XMLHttpRequest.DONE`, `DOMStringList.contains`, constructor `.prototype`s).
+- Dynamic `<script>` loading: fetches with Chrome 131 headers and compiles/executes strictly inside **`ferric_rt::ferric_vm::indirect_eval`**.
 
-## Storage & Offline
-- **`storage.rs`**: Backed by `redb` (`ferrous_storage.redb`, lazily opened on first storage access):
-  - `localStorage` (persistent) & `sessionStorage` (in-memory per runtime).
-  - `indexedDB`: `open`, `onupgradeneeded`, `IDBDatabase`, `IDBTransaction`, `IDBObjectStore` (`put`, `add`, `get`, `delete`, `clear`, `getAll`, `count`, `openCursor`, `createIndex`, `index`).
-- **`service_worker_and_cookies.rs`**: `caches` (`CacheStorage`/`Cache`), `navigator.serviceWorker` registration surface, and `IDBKeyRange`.
+### Extended Web APIs (`web_apis.rs`)
+- **Binary & Encoding:** Latin-1 `atob` / `btoa` (preserves raw `0x00..0xFF` bytes), real `Uint8Array`-backed `TextEncoder` / `TextDecoder`.
+- **`XMLHttpRequest`:** Real `reqwest` blocking client with Chrome 131 + `Sec-CH-UA` headers, `open`, `setRequestHeader`, `send`, `getResponseHeader`, `getAllResponseHeaders`, `responseType` (`""`, `"text"`, `"json"`, `"arraybuffer"`), and async `readystatechange`/`load`/`loadend`/`error` events.
+- **`fetch`:** Real `reqwest` client with Chrome 131 + `Sec-CH-UA` headers, `method`, `body`, `status`, `ok`, `headers.get`, `text()`, `json()`, `arrayBuffer()`.
+- **`WebSocket`:** Real TLS binary (`ArrayBuffer`/`Uint8Array`) + text WebSocket (`tungstenite` over `rustls`) on a background thread pumped into `drain_timers_and_jobs`. Sends `Origin` and Chrome 131 `User-Agent`.
+- **`crypto`:** CSPRNG `getRandomValues` & `randomUUID` (`getrandom`), plus `crypto.subtle`:
+  - `digest`: `SHA-256`, `SHA-384`, `SHA-512` (`sha2`)
+  - `sign` / `verify`: `HMAC` (`hmac`)
+  - `deriveBits` / `deriveKey`: `HKDF` (`hkdf`) & **`X25519`** (`x25519-dalek`, RFC 7748 `pkcs8`/`raw` keys)
+  - `encrypt` / `decrypt`: `AES-GCM` (`aes-gcm`), `AES-CBC` (`aes` + `cbc` PKCS7), & **`AES-CTR`** (`ctr` `Ctr128BE`)
+  - `importKey`, `exportKey`, `generateKey`, and DOM-compatible `NotSupportedError` / `OperationError` rejections
+- **`indexedDB` & `caches`:** Dexie-compatible in-memory store with `open`, `deleteDatabase`, `databases`, `cmp`, `IDBKeyRange` (`only`/`lowerBound`/`upperBound`/`bound`), async `onupgradeneeded`/`onsuccess`, request-tracked transaction completion (`complete` fires after pending requests drain + idle grace period), `createObjectStore` (`keyPath`/`autoIncrement`), `deleteObjectStore`, `createIndex`/`deleteIndex`/`index()` query methods, `put`, `add`, `get`, `delete`, `getAll`, `getAllKeys`, `clear`, `count`, `openCursor`, `openKeyCursor`, plus `globalThis.caches` (`CacheStorage`).
 
-## WebAssembly
-- **`wasm.rs`**: Powered by `wasmi`:
-  - `WebAssembly.Module`, `Instance`, `Memory`, `compile`, `instantiate`, `instantiateStreaming`.
-  - Supports JS callback imports (`importObject.env.*`) and bidirectional `WebAssembly.Memory` sync with JS `ArrayBuffer` / `DataView` / `TypedArray`.
+---
 
-## DOM, Workers, Observers & Media
-- **`dom_bridge.rs`**: `window`, `document`, `Element`, `Node`, `Event`/`CustomEvent`/`MouseEvent`/`KeyboardEvent`/`InputEvent`, `querySelector`/`All`, `classList`, `style`, `innerHTML`, `requestAnimationFrame`, `navigator` (including `clipboard`), `location`, `history`, `MutationObserver`, `ResizeObserver`, `IntersectionObserver`, `<canvas>` 2D, and `<img>` auto-decoding.
-- **`workers_and_blobs.rs`**: `Worker(url)` (real background OS threads with isolated `WebRuntime`s), `MessageChannel`/`MessagePort`, `Blob`, `File`, `FileReader`, `URL.createObjectURL`.
-- **`m7_apis.rs`**: `getComputedStyle`, `CSSStyleSheet`, `Range`/`Selection`, `ShadowRoot` (`attachShadow`), `contenteditable`, `BroadcastChannel`, `SharedWorker`, `Notification`, `ReadableStream`, and `<audio>`/`<video>` stubs.
+## Legacy WebRuntime Host (`crates/web-runtime/src/`)
+
+- **`event_loop.rs`**: `TokioJobExecutor` + `WebHostHooks` (microtask draining, timer scheduling, unhandled rejection tracking).
+- **`fetch.rs`**: Async `fetch` (`reqwest`, `VirtualFs`, shared `CookieJar`, `AbortSignal`, `ReadableStream`).
+- **`websocket.rs`**: `WebSocket` (`tokio-tungstenite`).
+- **`crypto.rs`**: `ring` + `aes` + `cbc` + `p256` (`digest`, `encrypt`/`decrypt`, `sign`/`verify`, `ECDH`, `HKDF`, `PBKDF2`).
+- **`storage.rs`**: `redb`-backed `localStorage`, `sessionStorage`, and `indexedDB`.
+- **`wasm.rs`**: `wasmi` `WebAssembly` support (`Module`, `Instance`, `Memory`, `compile`, `instantiate`, `instantiateStreaming`).
+- **`workers_and_blobs.rs`**: Background OS-thread `Worker`s, `MessageChannel`, `Blob`, `File`, `FileReader`.

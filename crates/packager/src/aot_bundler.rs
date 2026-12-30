@@ -17,6 +17,7 @@ use std::{
 use crate::bundler::{EntryScript, discover_bundle};
 
 const WEB_HOST_RS: &str = include_str!("../templates/aot_web_host/web_host.rs");
+const WEB_APIS_RS: &str = include_str!("../templates/aot_web_host/web_apis.rs");
 const PAINTER_HTML: &str = include_str!("../templates/aot_web_host/painter.html");
 
 #[derive(Debug, Clone)]
@@ -126,6 +127,8 @@ boa_parser = { version = "=0.22.0", optional = true }
     fs::create_dir_all(&src_dir).map_err(|e| format!("mkdir app/src: {e}"))?;
     fs::write(src_dir.join("web_host.rs"), WEB_HOST_RS)
         .map_err(|e| format!("write web_host.rs: {e}"))?;
+    fs::write(src_dir.join("web_apis.rs"), WEB_APIS_RS)
+        .map_err(|e| format!("write web_apis.rs: {e}"))?;
     fs::write(src_dir.join("painter.html"), PAINTER_HTML)
         .map_err(|e| format!("write painter.html: {e}"))?;
 
@@ -231,7 +234,7 @@ boa_parser = { version = "=0.22.0", optional = true }
     };
 
     let root_cargo = format!(
-        "[workspace]\nresolver = \"2\"\nmembers = [{}]\n\n[profile.dev]\ndebug = 0\n\n[profile.release]\nlto = \"thin\"\nstrip = \"symbols\"\n",
+        "[workspace]\nresolver = \"2\"\nmembers = [{}]\n\n[profile.dev]\ndebug = 0\n\n[profile.dev.package.ferric_rt]\nopt-level = 3\n\n[profile.dev.package.ferrous-aot-app]\nopt-level = 2\n\n[profile.release]\nlto = \"thin\"\nstrip = \"symbols\"\n",
         ws_members.join(", ")
     );
     fs::write(ws_root.join("Cargo.toml"), root_cargo)
@@ -244,15 +247,24 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
 base64 = "0.23"
+cbc = {{ version = "0.1", features = ["alloc"] }}
+ctr = "0.9"
 ferric_rt = {{ path = "../ferric_rt" }}
 ferrous-dom-engine = {{ path = {:?} }}
 getrandom = "0.2"
+hkdf = "0.12"
+hmac = "0.12"
 reqwest = {{ version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }}
 ryu-js = "=1.0.4"
 serde = {{ version = "1", features = ["derive"] }}
 serde_json = "1"
+sha2 = "0.10"
+tungstenite = {{ version = "0.24", features = ["rustls-tls-webpki-roots"] }}
 url = "2"
+x25519-dalek = {{ version = "2", features = ["static_secrets"] }}
 {bundle_deps}{webview_deps}
 "#,
         dom_engine_dir.display().to_string()
@@ -342,9 +354,9 @@ fn run_gui() -> Result<(), String> {{
                 web_host::drain_timers_and_jobs(16);
                 let patches = web_host::take_patches();
                 if !patches.is_empty() {{
-                    for p in patches {{
-                        if let Ok(one) = serde_json::to_string(&vec![p]) {{
-                            let _ = webview.evaluate_script(&format!("window.__ferrousApplyPatches && window.__ferrousApplyPatches({{one}});"));
+                    for chunk in patches.chunks(256) {{
+                        if let Ok(batch) = serde_json::to_string(chunk) {{
+                            let _ = webview.evaluate_script(&format!("window.__ferrousApplyPatches && window.__ferrousApplyPatches({{batch}});"));
                         }}
                     }}
                 }}

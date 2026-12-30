@@ -7,6 +7,9 @@
 
 #![allow(dead_code, unused_variables, unused_mut)]
 
+#[path = "web_apis.rs"]
+mod web_apis;
+
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
@@ -65,6 +68,8 @@ fn val_to_f64(v: &Value) -> f64 {
 fn obj_set(obj: &Value, name: &str, val: Value) {
     if let Value::Object(h) = obj {
         h.borrow_mut().insert(js_key(name), val);
+    } else {
+        let _ = set_property(obj, &js_str(name), val, false);
     }
 }
 
@@ -179,7 +184,8 @@ impl HostState {
 
     pub fn trace_msg(&self, cat: &str, msg: &str) {
         if self.trace {
-            eprintln!("[ferrous-aot:{cat}] {msg}");
+            let ms = self.start_instant.elapsed().as_millis();
+            eprintln!("[ferrous-aot:{cat} +{ms}ms] {msg}");
         }
     }
 
@@ -313,6 +319,7 @@ pub fn register_asset(path: &str, bytes: &[u8]) {
 /// Drain FerricJS Promise jobs + due timers. Returns true if any timer fired.
 pub fn drain_timers_and_jobs(max_steps: usize) -> bool {
     let mut fired_any = false;
+    web_apis::drain_websockets();
     for _ in 0..max_steps {
         let _ = runtime::promise::drain_jobs();
         let now = Instant::now();
@@ -540,7 +547,7 @@ fn maybe_run_injected_script(child_id: NodeId) {
         } else {
             HOST.with(|h| h.borrow().trace_msg("script-fetch", &full));
             reqwest::blocking::Client::builder()
-                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Ferrous/0.2")
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
                 .build()
                 .map_err(|e| e.to_string())
                 .and_then(|c| c.get(&full).send().map_err(|e| e.to_string()))
@@ -644,14 +651,12 @@ fn wrap_node(id: NodeId) -> Value {
     obj_set(&el, "localName", js_str(&tag_name.to_ascii_lowercase()));
     obj_set(&el, "namespaceURI", js_str("http://www.w3.org/1999/xhtml"));
     if node_type != 9 {
-        let doc_id = HOST.with(|h| h.borrow().tree.root);
         obj_accessor(
             &el,
             "ownerDocument",
             move |_, _, _| Ok(obj_get(&runtime::global_this(), "document")),
             |_, _, _| Ok(Value::Undefined),
         );
-        let _ = doc_id;
     } else {
         obj_set(&el, "ownerDocument", Value::Null);
     }
@@ -818,7 +823,7 @@ fn wrap_node(id: NodeId) -> Value {
                 let mut st = h.borrow_mut();
                 let is_frag = st.tree.nodes.get(&cid).is_some_and(|n| n.tag == "fragment");
                 if is_frag {
-                    let kids = st.tree.nodes.get(&cid).map(|n| n.children.clone()).unwrap_or_default();
+                    let kids = st.tree.nodes.get_mut(&cid).map(|n| std::mem::take(&mut n.children)).unwrap_or_default();
                     for &k in &kids {
                         st.tree.append_child(id, k);
                         st.emit_patch(json!({ "op": "append", "parent": id, "child": k }));
@@ -847,7 +852,7 @@ fn wrap_node(id: NodeId) -> Value {
                 let mut st = h.borrow_mut();
                 let is_frag = st.tree.nodes.get(&cid).is_some_and(|n| n.tag == "fragment");
                 if is_frag {
-                    let kids = st.tree.nodes.get(&cid).map(|n| n.children.clone()).unwrap_or_default();
+                    let kids = st.tree.nodes.get_mut(&cid).map(|n| std::mem::take(&mut n.children)).unwrap_or_default();
                     for &k in &kids {
                         st.tree.insert_before(id, k, ref_opt);
                         st.emit_patch(json!({ "op": "insertBefore", "parent": id, "child": k, "ref": ref_opt }));
@@ -1029,7 +1034,73 @@ fn wrap_node(id: NodeId) -> Value {
         Ok(Value::Undefined)
     }));
     obj_set(&el, "scrollIntoView", fn_val(|_, _, _| Ok(Value::Undefined)));
-    obj_set(&el, "getContext", fn_val(|_, _, _| Ok(Value::Null)));
+    obj_set(&el, "getContext", fn_val(move |this, _, args| {
+        let kind = args.first().map(val_to_string).unwrap_or_default();
+        if kind != "2d" {
+            return Ok(Value::Null);
+        }
+        let ctx = Value::object();
+        obj_set(&ctx, "canvas", this);
+        for (prop, default) in [
+            ("fillStyle", "#000000"),
+            ("strokeStyle", "#000000"),
+            ("font", "10px sans-serif"),
+            ("textAlign", "start"),
+            ("textBaseline", "alphabetic"),
+            ("lineCap", "butt"),
+            ("lineJoin", "miter"),
+        ] {
+            let p_name = prop.to_string();
+            let p_val = Rc::new(RefCell::new(default.to_string()));
+            let g_val = p_val.clone();
+            obj_accessor(
+                &ctx,
+                prop,
+                move |_, _, _| Ok(js_str(&g_val.borrow())),
+                move |_, _, a| {
+                    let s = a.first().map(val_to_string).unwrap_or_default();
+                    *p_val.borrow_mut() = s.clone();
+                    HOST.with(|h| h.borrow_mut().emit_patch(json!({ "op": "canvas2d", "id": id, "cmd": "prop", "prop": p_name, "value": s })));
+                    Ok(Value::Undefined)
+                },
+            );
+        }
+        for (prop, default) in [("lineWidth", 1.0), ("globalAlpha", 1.0)] {
+            let p_name = prop.to_string();
+            let p_val = Rc::new(RefCell::new(default));
+            let g_val = p_val.clone();
+            obj_accessor(
+                &ctx,
+                prop,
+                move |_, _, _| Ok(Value::Number(*g_val.borrow())),
+                move |_, _, a| {
+                    let n = a.first().map(val_to_f64).unwrap_or(default);
+                    *p_val.borrow_mut() = n;
+                    HOST.with(|h| h.borrow_mut().emit_patch(json!({ "op": "canvas2d", "id": id, "cmd": "prop", "prop": p_name, "value": n })));
+                    Ok(Value::Undefined)
+                },
+            );
+        }
+        for method in [
+            "fillRect", "strokeRect", "clearRect", "beginPath", "closePath",
+            "moveTo", "lineTo", "rect", "arc", "stroke", "fill", "save",
+            "restore", "scale", "translate", "rotate", "setTransform",
+        ] {
+            let m_name = method.to_string();
+            obj_set(&ctx, method, fn_val(move |_, _, a| {
+                let nums: Vec<f64> = a.iter().map(val_to_f64).collect();
+                HOST.with(|h| h.borrow_mut().emit_patch(json!({ "op": "canvas2d", "id": id, "cmd": m_name, "args": nums })));
+                Ok(Value::Undefined)
+            }));
+        }
+        obj_set(&ctx, "measureText", fn_val(|_, _, a| {
+            let s = a.first().map(val_to_string).unwrap_or_default();
+            let m = Value::object();
+            obj_set(&m, "width", Value::Number((s.len() as f64) * 7.0));
+            Ok(m)
+        }));
+        Ok(ctx)
+    }));
 
     // Live DOM-patch accessors so `el.textContent = "..."`, `el.innerHTML = "..."`,
     // `el.className = "..."`, `el.id = "..."`, `el.value = "..."`, `el.src = "..."`
@@ -1077,6 +1148,8 @@ fn wrap_node(id: NodeId) -> Value {
         ("value", "value"),
         ("src", "src"),
         ("href", "href"),
+        ("width", "width"),
+        ("height", "height"),
     ] {
         let attr_g = attr.to_string();
         let attr_s = attr.to_string();
@@ -1321,6 +1394,10 @@ fn build_document() -> Value {
     obj_set(&doc, "readyState", js_str("complete"));
     obj_set(&doc, "visibilityState", js_str("visible"));
     obj_set(&doc, "hidden", Value::Bool(false));
+    obj_set(&doc, "hasFocus", fn_val(|_, _, _| Ok(Value::Bool(true))));
+    obj_set(&doc, "compatMode", js_str("CSS1Compat"));
+    obj_set(&doc, "adoptNode", fn_val(|_, _, a| Ok(a.first().cloned().unwrap_or(Value::Undefined))));
+    obj_set(&doc, "importNode", fn_val(|_, _, a| Ok(a.first().cloned().unwrap_or(Value::Undefined))));
     obj_set(&doc, "compatMode", js_str("CSS1Compat"));
     obj_set(&doc, "characterSet", js_str("UTF-8"));
     obj_set(&doc, "contentType", js_str("text/html"));
@@ -1967,13 +2044,15 @@ pub fn install_web_globals(base_origin: &str) {
                     let onm = obj_get(&dst_t, "onmessage");
                     if onm.is_callable() {
                         if let Err(e) = onm.call_with_receiver(dst_t.clone(), std::slice::from_ref(&ev)) {
-                            record_error("MessageChannel.onmessage", &e.to_string());
+                            let j = obj_get(&runtime::global_this(), "JSON");
+                            let st = obj_get(&j, "stringify").call_with_receiver(j, std::slice::from_ref(&data)).ok().map(|v| val_to_string(&v)).unwrap_or_default();
+                            eprintln!("[MC-ERR] onmessage: {e} data={}", st.chars().take(200).collect::<String>());
                         }
                     }
                     let cbs: Vec<Value> = dl_t.borrow().clone();
                     for l in cbs {
                         if let Err(e) = l.call_with_receiver(dst_t.clone(), std::slice::from_ref(&ev)) {
-                            record_error("MessageChannel.listener", &e.to_string());
+                            eprintln!("[MC-ERR] listener: {e}");
                         }
                     }
                     Ok(Value::Undefined)
@@ -2162,34 +2241,5 @@ pub fn install_web_globals(base_origin: &str) {
     }));
     runtime::set_global("indexedDB", idb);
 
-    // fetch (real reqwest)
-    runtime::set_global("fetch", fn_val(|_, _, args| {
-        let url_str = args.first().map(val_to_string).unwrap_or_default();
-        let full = resolve_script_url(&url_str);
-        HOST.with(|h| h.borrow().trace_msg("fetch", &full));
-        Ok(runtime::promise::spawn(async move {
-            let text = reqwest::blocking::get(&full)
-                .and_then(|r| r.text())
-                .unwrap_or_default();
-            let resp = Value::object();
-            obj_set(&resp, "ok", Value::Bool(true));
-            obj_set(&resp, "status", Value::Number(200.0));
-            obj_set(&resp, "url", js_str(&full));
-            let t1 = text.clone();
-            obj_set(&resp, "text", fn_val(move |_, _, _| {
-                let s = t1.clone();
-                Ok(runtime::promise::spawn(async move { Ok(js_str(&s)) }))
-            }));
-            let t2 = text.clone();
-            obj_set(&resp, "json", fn_val(move |_, _, _| {
-                let s = t2.clone();
-                Ok(runtime::promise::spawn(async move {
-                    let json_obj = obj_get(&runtime::global_this(), "JSON");
-                    let parse_fn = obj_get(&json_obj, "parse");
-                    parse_fn.call(&[js_str(&s)])
-                }))
-            }));
-            Ok(resp)
-        }))
-    }));
+    web_apis::install_extended_web_apis();
 }

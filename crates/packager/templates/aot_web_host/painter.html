@@ -193,6 +193,20 @@
         document.head.appendChild(st);
         break;
       }
+      case "canvas2d": {
+        const cv = nodes.get(p.id);
+        if (cv && cv.getContext) {
+          const ctx = cv.getContext("2d");
+          if (ctx) {
+            if (p.cmd === "prop") {
+              ctx[p.prop] = p.value;
+            } else if (typeof ctx[p.cmd] === "function") {
+              ctx[p.cmd].apply(ctx, Array.isArray(p.args) ? p.args : []);
+            }
+          }
+        }
+        break;
+      }
     }
   }
 

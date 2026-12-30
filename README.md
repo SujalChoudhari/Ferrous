@@ -8,65 +8,55 @@
 
 [Usage](docs/USAGE.md) · [Architecture](docs/ARCHITECTURE.md) · [Web APIs](docs/WEB-APIS.md)
 
+## Execution Model (`--aot`)
+
+- **Static JS bundles** → AOT-compiled via **FerricJS** (`shipment emit-module`) into native Rust crates and x86-64 machine code inside the executable (**zero Boa, zero V8 running app JS**).
+- **Dynamic JS** (`eval`, `new Function`, runtime-fetched `<script src>` chunks) → compiled to bytecode and executed strictly inside **FerricVM** (`ferric_rt::ferric_vm`).
+- **UI layer** → `--webview-paint` pushes typed `{op, ...}` DOM patches over IPC to a zero-app-JS `painter.html` host (or uses pure-Rust `ferrous-dom-engine` with `taffy` + `tiny-skia` + `winit`).
+
 ## Workspace Architecture
 
 ```text
 Ferrous/
-├── vendor/ferricjs/      # FerricJS ECMAScript runtime & module parser (git submodule)
+├── vendor/ferricjs/                    # FerricJS AOT compiler, runtime & FerricVM
 └── crates/
-    ├── web-runtime/      # Tokio event loop & Web APIs (fetch, WebSocket, WebCrypto, IndexedDB, WASM, Workers)
-    ├── dom-engine/       # Live DOM, CSS styling, taffy layout, tiny-skia rasterizer, image/SVG, winit windowing
-    └── packager/         # `ferrous` CLI (`run` and `build`)
+    ├── web-runtime/                    # Legacy Tokio/Boa event loop & Web APIs
+    ├── dom-engine/                     # Live DOM, CSS selectors, taffy layout, tiny-skia raster, winit windowing
+    └── packager/                       # `ferrous` CLI (`run`, `build`, `--aot`, `--webview-paint`)
+        └── templates/aot_web_host/     # Native AOT+FerricVM web host (web_host.rs, web_apis.rs, painter.html)
 ```
 
 ## Quick Start
 
 ```sh
-# Clone with submodule
-git clone --recursive https://github.com/SujalChoudhari/Ferrous.git
-cd Ferrous
+# 1. Build the FerricJS AOT emitter (`shipment`)
+cargo build --manifest-path vendor/ferricjs/Cargo.toml --release --bin shipment
 
-# Run a JS file or inline script in the Ferrous web host
-cargo run -p ferrous-packager -- run -e "21 * 2"
-cargo run -p ferrous-packager -- run path/to/app.mjs
+# 2. Compile a live site with FerricJS AOT + FerricVM (native Windows MSVC — no WSL required)
+cargo run -p ferrous-packager -- build https://web.whatsapp.com -o WhatsAppWebQr.exe --aot --webview-paint --debug
 
-# Compile a local dist/ bundle (index.html + JS chunks + .wasm) into a standalone binary
-cargo run -p ferrous-packager -- build ./my-app/dist -o my-app
-./my-app            # opens a winit window when a display is present, or runs headless
-./my-app --headless # force headless execution
-
-# Compile directly from a live URL (snapshots index.html + scripts, with remote fetch fallback)
-cargo run -p ferrous-packager -- build https://example.com -o my-site
-./my-site
+# 3. Inspect runtime trace without opening a window
+./WhatsAppWebQr.exe --headless --trace
 ```
 
-Use `--debug` with `ferrous build` for faster incremental development builds.
-
-## Implemented Web Platform Surface
+## AOT + FerricVM Web Platform Surface
 
 | Area | Implemented APIs & Backing |
 | --- | --- |
-| **Event Loop & Globals** | Tokio `current_thread` + `LocalSet` (`TokioJobExecutor`), `setTimeout`/`clearTimeout`, `setInterval`/`clearInterval`, `queueMicrotask`, `requestAnimationFrame`, `performance.now()`, `console`, `TextEncoder`/`TextDecoder`, `URL`/`URLSearchParams`, `atob`/`btoa`, `AbortController`/`AbortSignal`, `structuredClone`, unhandled rejection tracking |
-| **Networking & Cookies** | `fetch()` (`reqwest` with `rustls-tls`), `Headers`, `Response` (`text`, `json`, `arrayBuffer`, `body` `ReadableStream`), `VirtualFs` + remote origin fallback, shared `CookieJar` (`Set-Cookie` / `Cookie` / `document.cookie`), `WebSocket` (`ws://` & `wss://` text and binary `ArrayBuffer` frames via `tokio-tungstenite`) |
-| **Web Crypto** | `crypto.getRandomValues`, `crypto.randomUUID`, `crypto.subtle` (`digest`, `generateKey`, `importKey`/`exportKey` in `raw`/`spki`/`pkcs8`/`jwk`, `encrypt`/`decrypt` AES-GCM & AES-CBC, `sign`/`verify` HMAC/ECDSA/Ed25519, reusable P-256 `ECDH`, `HKDF`, `PBKDF2`) |
-| **Storage & Offline** | Persistent `localStorage`, `sessionStorage`, `indexedDB` (`redb`-backed stores, `createIndex`, `index()`, `IDBKeyRange`, `openCursor`), `caches` (`CacheStorage`/`Cache`), `navigator.serviceWorker` registration surface |
-| **WebAssembly** | `WebAssembly.Module`, `Instance`, `Memory`, `compile`, `instantiate`, `instantiateStreaming` (`wasmi`) with JS function imports (`importObject`) and bidirectional `WebAssembly.Memory` |
-| **DOM, CSS & Windowing** | `document`, `Element`, `Node`, `Event`/`CustomEvent`/`MouseEvent`/`KeyboardEvent`/`InputEvent`, `querySelector`/`querySelectorAll`, `classList`, `style`, `innerHTML`, `getComputedStyle`, `CSSStyleSheet`, `Range`/`Selection`, `ShadowRoot`, `contenteditable`, `taffy` flexbox/grid/block layout + `hit_test`, `tiny-skia` 2D rasterizer, `winit` + `softbuffer` native window |
-| **Workers, Observers & Media** | `Worker` (background OS threads), `SharedWorker`, `MessageChannel`/`MessagePort`, `BroadcastChannel`, `MutationObserver`, `ResizeObserver`, `IntersectionObserver`, `Blob`, `File`, `FileReader`, `URL.createObjectURL`, PNG/JPEG/WebP (`image`) & SVG (`resvg`) `<img>` decoding, `<canvas>` 2D, `navigator.clipboard` |
-
-## Environment Variables
-
-- `FERROUS_STORAGE_DIR`: Override the directory where `ferrous_storage.redb` (`localStorage` and `indexedDB`) is stored (defaults to `~/.local/share/ferrous/default`).
-- `FERROUS_TLS_INSECURE=1`: Allow self-signed TLS certificates in `fetch()` (for local development/testing).
+| **JS Execution** | FerricJS static AOT Rust crates (`wa_bundle_0..N`) + FerricVM bytecode VM (closures with live mutation, `async`/`await`, generators, `class`/`super`, destructuring, spread, `?.`, `??=`/`&&=`/`||=`, `arguments`, regex, templates, `BigInt`, `try`/`catch`/`finally`, `switch`, labelled `break`/`continue`) |
+| **Networking** | `XMLHttpRequest` & `fetch` (`reqwest` `rustls-tls`, Chrome 131 + `Sec-CH-UA` headers), TLS `WebSocket` (`tungstenite`, binary `ArrayBuffer`/`Uint8Array` + text frames, `WsIn::Open` microtask barrier) |
+| **Web Crypto** | `crypto.getRandomValues`, `crypto.randomUUID` (`getrandom`), `crypto.subtle` (`SHA-256`/`384`/`512`, `HMAC`, `HKDF`, `X25519`, `AES-GCM`, `AES-CBC`, `AES-CTR`, `importKey`/`exportKey`/`generateKey`) |
+| **Storage & Encoding** | Dexie-compatible in-memory `indexedDB` (request-tracked tx completion, `IDBKeyRange`, `cmp`, `deleteIndex`, `index()`), `caches` (`CacheStorage`), Latin-1 `atob`/`btoa`, real `Uint8Array`-backed `TextEncoder`/`TextDecoder` |
+| **DOM & IPC Painter** | Live DOM tree (`DocumentFragment` flattening, camelCase `dataset`, `style`, `MessageChannel`, `CanvasRenderingContext2D` -> batched `{op: "canvas2d"}` patches, `document.hasFocus()`, ~100 DOM/Event/Web constructors), zero-app-JS `painter.html` IPC receiver |
 
 ## Testing & Verification
 
 ```sh
-# Run all crate unit and integration tests
+# Run workspace crate tests
 cargo test -p ferrous-web-runtime -p ferrous-dom-engine -p ferrous-packager
 
 # Lint workspace crates
 cargo clippy -p ferrous-web-runtime -p ferrous-dom-engine -p ferrous-packager --all-targets --no-deps -- -D warnings
 ```
 
-> **Note:** Ferrous uses cross-platform Rust crates (`winit`, `softbuffer`, `reqwest`, `tokio-tungstenite`, `redb`, `wasmi`, `ring`), while the current CI/test baseline was verified on Linux x86-64.
+> **Note:** Native Windows MSVC builds (PowerShell 5.1, no WSL) and Linux x86-64 builds are supported. Set `CARGO_TARGET_DIR` to reuse compiled bundle caches across rebuilds.
