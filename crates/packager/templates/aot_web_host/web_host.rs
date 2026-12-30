@@ -377,21 +377,101 @@ pub fn title() -> String {
     HOST.with(|h| h.borrow().title.clone())
 }
 
+/// Open an external http(s) URL in the OS default browser without shell interpolation.
+pub fn open_external_url(raw_url: &str) {
+    let trimmed = raw_url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return;
+    }
+    HOST.with(|h| h.borrow().trace_msg("open-external", trimmed));
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(trimmed).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+    }
+}
+
+fn find_anchor_href(node_id: NodeId) -> Option<String> {
+    HOST.with(|h| {
+        let st = h.borrow();
+        let mut cur = Some(node_id);
+        while let Some(id) = cur {
+            let n = st.tree.nodes.get(&id)?;
+            if n.tag.eq_ignore_ascii_case("a")
+                && let Some(href) = n.attrs.get("href")
+                && !href.is_empty()
+            {
+                return Some(href.clone());
+            }
+            cur = n.parent;
+        }
+        None
+    })
+}
+
+pub fn next_timer_due() -> Option<Instant> {
+    HOST.with(|h| h.borrow().timers.iter().map(|t| t.due).min())
+}
+
 pub fn dispatch_ui_event(target_id: NodeId, ev_type: &str, key: &str, value: &str, x: f64, y: f64) {
+    dispatch_ui_event_with_href(target_id, ev_type, key, value, x, y, None);
+}
+
+pub fn dispatch_ui_event_with_href(
+    target_id: NodeId,
+    ev_type: &str,
+    key: &str,
+    value: &str,
+    x: f64,
+    y: f64,
+    fallback_href: Option<&str>,
+) {
     let ev = make_event(ev_type, true, true);
     obj_set(&ev, "key", js_str(key));
     obj_set(&ev, "clientX", Value::Number(x));
     obj_set(&ev, "clientY", Value::Number(y));
+    obj_set(&ev, "pageX", Value::Number(x));
+    obj_set(&ev, "pageY", Value::Number(y));
+    obj_set(&ev, "screenX", Value::Number(x));
+    obj_set(&ev, "screenY", Value::Number(y));
+    obj_set(&ev, "x", Value::Number(x));
+    obj_set(&ev, "y", Value::Number(y));
     if target_id > 0 {
         let el = wrap_node(target_id);
         if ev_type == "input" {
             HOST.with(|h| h.borrow_mut().tree.set_attribute(target_id, "value", value));
             obj_set(&el, "value", js_str(value));
         }
+        if ev_type == "click" {
+            let doc = obj_get(&runtime::global_this(), "document");
+            obj_set(&doc, "activeElement", el.clone());
+        }
         obj_set(&ev, "target", el.clone());
-        let _ = dispatch_node_event(target_id, ev_type, ev);
+        obj_set(&ev, "srcElement", el.clone());
+        let _ = dispatch_node_event(target_id, ev_type, ev.clone());
     } else {
-        dispatch_window_event(ev_type, ev);
+        dispatch_window_event(ev_type, ev.clone());
+    }
+    if ev_type == "click" && !matches!(obj_get(&ev, "defaultPrevented"), Value::Bool(true)) {
+        let href = (target_id > 0)
+            .then(|| find_anchor_href(target_id))
+            .flatten()
+            .or_else(|| fallback_href.map(str::to_string));
+        if let Some(h) = href {
+            let resolved = resolve_script_url(&h);
+            if resolved.starts_with("http://") || resolved.starts_with("https://") {
+                open_external_url(&resolved);
+            }
+        }
     }
     drain_timers_and_jobs(32);
 }
@@ -437,33 +517,68 @@ fn dispatch_window_event(ev_type: &str, ev: Value) {
 }
 
 fn dispatch_node_event(node_id: NodeId, ev_type: &str, ev: Value) -> bool {
-    let mut cur = Some(node_id);
-    while let Some(id) = cur {
-        let (cbs, next_parent) = HOST.with(|h| {
-            let st = h.borrow();
-            let list = st
+    let target_wrapper = wrap_node(node_id);
+    if matches!(obj_get(&ev, "target"), Value::Null | Value::Undefined) {
+        obj_set(&ev, "target", target_wrapper.clone());
+    }
+    if matches!(obj_get(&ev, "srcElement"), Value::Null | Value::Undefined) {
+        obj_set(&ev, "srcElement", obj_get(&ev, "target"));
+    }
+    // Build full propagation path once for composedPath() and bubbling.
+    let mut path: Vec<NodeId> = Vec::new();
+    HOST.with(|h| {
+        let st = h.borrow();
+        let mut cur = Some(node_id);
+        while let Some(id) = cur {
+            path.push(id);
+            cur = st.tree.nodes.get(&id).and_then(|n| n.parent);
+        }
+    });
+    let path_wrappers: Vec<Value> = path.iter().copied().map(wrap_node).collect();
+    let path_for_fn = path_wrappers.clone();
+    obj_set(&ev, "composedPath", fn_val(move |_, _, _| Ok(Value::array(path_for_fn.clone()))));
+    let bubbles = matches!(obj_get(&ev, "bubbles"), Value::Bool(true));
+    for (idx, id) in path.iter().copied().enumerate() {
+        if idx > 0 && !bubbles {
+            break;
+        }
+        if matches!(obj_get(&ev, "_stopped"), Value::Bool(true)) {
+            break;
+        }
+        let cbs: Vec<Value> = HOST.with(|h| {
+            h.borrow()
                 .listeners
                 .get(&(id, ev_type.to_string()))
                 .cloned()
-                .unwrap_or_default();
-            let p = st.tree.nodes.get(&id).and_then(|n| n.parent);
-            (list, p)
+                .unwrap_or_default()
         });
-        let wrapper = wrap_node(id);
+        let wrapper = path_wrappers[idx].clone();
+        obj_set(&ev, "currentTarget", wrapper.clone());
+        obj_set(&ev, "eventPhase", Value::Number(if idx == 0 { 2.0 } else { 3.0 }));
         let on_prop = obj_get(&wrapper, &format!("on{ev_type}"));
         if on_prop.is_callable()
-            && let Err(e) = on_prop.call(std::slice::from_ref(&ev))
+            && let Err(e) = on_prop.call_with_receiver(wrapper.clone(), std::slice::from_ref(&ev))
         {
             record_error(&format!("on{ev_type}"), &e.to_string());
         }
         for cb in cbs {
-            if let Err(e) = cb.call(std::slice::from_ref(&ev)) {
-                record_error(&format!("listener:{ev_type}"), &e.to_string());
+            if matches!(obj_get(&ev, "_immediateStopped"), Value::Bool(true)) {
+                break;
+            }
+            if let Err(e) = cb.call_with_receiver(wrapper.clone(), std::slice::from_ref(&ev)) {
+                record_error(&format!("listener:{ev_type}(id={id})"), &e.to_string());
             }
         }
-        cur = next_parent;
     }
-    true
+    if bubbles && !matches!(obj_get(&ev, "_stopped"), Value::Bool(true)) {
+        let g = runtime::global_this();
+        obj_set(&ev, "currentTarget", g.clone());
+        obj_set(&ev, "eventPhase", Value::Number(3.0));
+        dispatch_window_event(ev_type, ev.clone());
+    }
+    obj_set(&ev, "currentTarget", Value::Null);
+    obj_set(&ev, "eventPhase", Value::Number(0.0));
+    !matches!(obj_get(&ev, "defaultPrevented"), Value::Bool(true))
 }
 
 fn make_event(ev_type: &str, bubbles: bool, cancelable: bool) -> Value {
@@ -471,26 +586,147 @@ fn make_event(ev_type: &str, bubbles: bool, cancelable: bool) -> Value {
     obj_set(&ev, "type", js_str(ev_type));
     obj_set(&ev, "bubbles", Value::Bool(bubbles));
     obj_set(&ev, "cancelable", Value::Bool(cancelable));
+    obj_set(&ev, "composed", Value::Bool(bubbles));
     obj_set(&ev, "defaultPrevented", Value::Bool(false));
+    obj_set(&ev, "cancelBubble", Value::Bool(false));
+    obj_set(&ev, "returnValue", Value::Bool(true));
+    obj_set(&ev, "isTrusted", Value::Bool(true));
+    obj_set(&ev, "eventPhase", Value::Number(0.0));
+    obj_set(&ev, "timeStamp", Value::Number(HOST.with(|h| h.borrow().start_instant.elapsed().as_secs_f64() * 1000.0)));
+    obj_set(&ev, "detail", Value::Number(if ev_type == "click" { 1.0 } else { 0.0 }));
+    obj_set(&ev, "button", Value::Number(0.0));
+    obj_set(&ev, "buttons", Value::Number(0.0));
+    obj_set(&ev, "which", Value::Number(if ev_type == "click" { 1.0 } else { 0.0 }));
+    obj_set(&ev, "altKey", Value::Bool(false));
+    obj_set(&ev, "ctrlKey", Value::Bool(false));
+    obj_set(&ev, "metaKey", Value::Bool(false));
+    obj_set(&ev, "shiftKey", Value::Bool(false));
+    obj_set(&ev, "relatedTarget", Value::Null);
     obj_set(&ev, "target", Value::Null);
+    obj_set(&ev, "srcElement", Value::Null);
     obj_set(&ev, "currentTarget", Value::Null);
+    obj_set(&ev, "view", runtime::global_this());
+    obj_set(&ev, "_stopped", Value::Bool(false));
+    obj_set(&ev, "_immediateStopped", Value::Bool(false));
+    obj_set(&ev, "getModifierState", fn_val(|_, _, _| Ok(Value::Bool(false))));
+    obj_set(&ev, "composedPath", fn_val(|_, _, _| Ok(Value::array(Vec::new()))));
     obj_set(&ev, "preventDefault", fn_val(|this, _, _| {
         obj_set(&this, "defaultPrevented", Value::Bool(true));
+        obj_set(&this, "returnValue", Value::Bool(false));
         Ok(Value::Undefined)
     }));
-    obj_set(&ev, "stopPropagation", fn_val(|_, _, _| Ok(Value::Undefined)));
-    obj_set(&ev, "stopImmediatePropagation", fn_val(|_, _, _| Ok(Value::Undefined)));
+    obj_set(&ev, "stopPropagation", fn_val(|this, _, _| {
+        obj_set(&this, "_stopped", Value::Bool(true));
+        obj_set(&this, "cancelBubble", Value::Bool(true));
+        Ok(Value::Undefined)
+    }));
+    obj_set(&ev, "stopImmediatePropagation", fn_val(|this, _, _| {
+        obj_set(&this, "_stopped", Value::Bool(true));
+        obj_set(&this, "_immediateStopped", Value::Bool(true));
+        obj_set(&this, "cancelBubble", Value::Bool(true));
+        Ok(Value::Undefined)
+    }));
     ev
+}
+
+fn script_cache_dir() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("Ferrous").join("script_cache");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+fn script_cache_path(url: &str) -> Option<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+    let dir = script_cache_dir()?;
+    let digest = Sha256::digest(url.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(dir.join(format!("{hex}.js")))
+}
+
+thread_local! {
+    static SCRIPT_HTTP_CLIENT: RefCell<Option<reqwest::blocking::Client>> = const { RefCell::new(None) };
+}
+
+fn fetch_script_cached(full: &str) -> Result<Vec<u8>, String> {
+    if let Some(path) = script_cache_path(full)
+        && let Ok(bytes) = std::fs::read(&path)
+        && !bytes.is_empty()
+    {
+        HOST.with(|h| h.borrow().trace_msg("script-cache-hit", &format!("{} bytes {full}", bytes.len())));
+        return Ok(bytes);
+    }
+    HOST.with(|h| h.borrow().trace_msg("script-fetch", full));
+    let client = SCRIPT_HTTP_CLIENT.with(|cell| {
+        if cell.borrow().is_none() {
+            let c = reqwest::blocking::Client::builder()
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                .pool_max_idle_per_host(8)
+                .build()
+                .map_err(|e| e.to_string())?;
+            *cell.borrow_mut() = Some(c);
+        }
+        Ok::<reqwest::blocking::Client, String>(cell.borrow().as_ref().unwrap().clone())
+    })?;
+    let bytes = client
+        .get(full)
+        .send()
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?
+        .bytes()
+        .map(|b| b.to_vec())
+        .map_err(|e| e.to_string())?;
+    if let Some(path) = script_cache_path(full) {
+        let tmp = path.with_extension("js.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+    Ok(bytes)
+}
+
+fn vm_cache_path(origin: &str) -> Option<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("Ferrous").join("vm_cache");
+    std::fs::create_dir_all(&dir).ok()?;
+    let digest = Sha256::digest(origin.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(dir.join(format!("{hex}.fvm")))
 }
 
 /// Compile and execute a dynamic `<script>` source strictly inside **FerricVM** (no Boa, no V8).
 pub fn execute_dynamic_script_in_ferric_vm(src: &str, origin: &str) {
+    let t0 = Instant::now();
+    let (res, hit) = if src.len() >= 4096
+        && let Some(path) = vm_cache_path(origin)
+    {
+        ferric_rt::ferric_vm::indirect_eval_cached(src, &path)
+    } else {
+        (ferric_rt::ferric_vm::indirect_eval(&[js_str(src)]), false)
+    };
+    let elapsed_ms = t0.elapsed().as_millis();
+    let mode = if hit { "vm-cache-hit" } else { "vm-compiled" };
     HOST.with(|h| {
         h.borrow()
-            .trace_msg("script-vm", &format!("compiling {} bytes from {origin} via FerricVM", src.len()));
+            .trace_msg("script-vm", &format!("{mode} {} bytes from {origin} took {elapsed_ms}ms", src.len()));
     });
-    let code_val = js_str(src);
-    if let Err(err) = ferric_rt::ferric_vm::indirect_eval(&[code_val]) {
+    if let Err(err) = res {
         record_error(&format!("FerricVM({origin})"), &err.to_string());
     }
 }
@@ -545,14 +781,7 @@ fn maybe_run_injected_script(child_id: NodeId) {
         let bytes = if let Some(b) = cached {
             Ok(b)
         } else {
-            HOST.with(|h| h.borrow().trace_msg("script-fetch", &full));
-            reqwest::blocking::Client::builder()
-                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-                .build()
-                .map_err(|e| e.to_string())
-                .and_then(|c| c.get(&full).send().map_err(|e| e.to_string()))
-                .and_then(|r| r.error_for_status().map_err(|e| e.to_string()))
-                .and_then(|r| r.bytes().map(|b| b.to_vec()).map_err(|e| e.to_string()))
+            fetch_script_cached(&full)
         };
         match bytes {
             Ok(b) => {
@@ -1030,7 +1259,15 @@ fn wrap_node(id: NodeId) -> Value {
     obj_set(&el, "blur", fn_val(|_, _, _| Ok(Value::Undefined)));
     obj_set(&el, "click", fn_val(move |_, _, _| {
         let ev = make_event("click", true, true);
-        dispatch_node_event(id, "click", ev);
+        dispatch_node_event(id, "click", ev.clone());
+        if !matches!(obj_get(&ev, "defaultPrevented"), Value::Bool(true))
+            && let Some(href) = find_anchor_href(id)
+        {
+            let resolved = resolve_script_url(&href);
+            if resolved.starts_with("http://") || resolved.starts_with("https://") {
+                open_external_url(&resolved);
+            }
+        }
         Ok(Value::Undefined)
     }));
     obj_set(&el, "scrollIntoView", fn_val(|_, _, _| Ok(Value::Undefined)));
@@ -1953,8 +2190,77 @@ pub fn install_web_globals(base_origin: &str) {
         obj_set(&o, "host", js_str(parsed.host_str().unwrap_or("")));
         obj_set(&o, "hostname", js_str(parsed.host_str().unwrap_or("")));
         obj_set(&o, "pathname", js_str(parsed.path()));
-        obj_set(&o, "search", js_str(&parsed.query().map(|q| format!("?{q}")).unwrap_or_default()));
+        let init_search = parsed.query().map(|q| format!("?{q}")).unwrap_or_default();
+        obj_set(&o, "search", js_str(&init_search));
         obj_set(&o, "hash", js_str(&parsed.fragment().map(|f| format!("#{f}")).unwrap_or_default()));
+        // Live URLSearchParams backed by the shared parsed Url so searchParams.set() updates search & href.
+        let url_cell = Rc::new(RefCell::new(parsed));
+        let sp = Value::object();
+        let u_get = url_cell.clone();
+        obj_set(&sp, "get", fn_val(move |_, _, a| {
+            let k = a.first().map(val_to_string).unwrap_or_default();
+            let v = u_get.borrow().query_pairs().find(|(pk, _)| pk.as_ref() == k).map(|(_, pv)| pv.into_owned());
+            Ok(v.map(|s| js_str(&s)).unwrap_or(Value::Null))
+        }));
+        let u_has = url_cell.clone();
+        obj_set(&sp, "has", fn_val(move |_, _, a| {
+            let k = a.first().map(val_to_string).unwrap_or_default();
+            Ok(Value::Bool(u_has.borrow().query_pairs().any(|(pk, _)| pk == k)))
+        }));
+        let u_set = url_cell.clone();
+        let o_set = o.clone();
+        obj_set(&sp, "set", fn_val(move |_, _, a| {
+            let k = a.first().map(val_to_string).unwrap_or_default();
+            let v = a.get(1).map(val_to_string).unwrap_or_default();
+            let mut u = u_set.borrow_mut();
+            let mut pairs: Vec<(String, String)> = u.query_pairs().filter(|(pk, _)| pk.as_ref() != k).map(|(pk, pv)| (pk.into_owned(), pv.into_owned())).collect();
+            pairs.push((k, v));
+            {
+                let mut qp = u.query_pairs_mut();
+                qp.clear();
+                for (pk, pv) in pairs {
+                    qp.append_pair(&pk, &pv);
+                }
+            }
+            obj_set(&o_set, "search", js_str(&u.query().map(|q| format!("?{q}")).unwrap_or_default()));
+            obj_set(&o_set, "href", js_str(u.as_str()));
+            Ok(Value::Undefined)
+        }));
+        let u_del = url_cell.clone();
+        let o_del = o.clone();
+        obj_set(&sp, "delete", fn_val(move |_, _, a| {
+            let k = a.first().map(val_to_string).unwrap_or_default();
+            let mut u = u_del.borrow_mut();
+            let pairs: Vec<(String, String)> = u.query_pairs().filter(|(pk, _)| pk.as_ref() != k).map(|(pk, pv)| (pk.into_owned(), pv.into_owned())).collect();
+            if pairs.is_empty() {
+                u.set_query(None);
+            } else {
+                let mut qp = u.query_pairs_mut();
+                qp.clear();
+                for (pk, pv) in pairs {
+                    qp.append_pair(&pk, &pv);
+                }
+            }
+            obj_set(&o_del, "search", js_str(&u.query().map(|q| format!("?{q}")).unwrap_or_default()));
+            obj_set(&o_del, "href", js_str(u.as_str()));
+            Ok(Value::Undefined)
+        }));
+        let u_app = url_cell.clone();
+        let o_app = o.clone();
+        obj_set(&sp, "append", fn_val(move |_, _, a| {
+            let k = a.first().map(val_to_string).unwrap_or_default();
+            let v = a.get(1).map(val_to_string).unwrap_or_default();
+            let mut u = u_app.borrow_mut();
+            u.query_pairs_mut().append_pair(&k, &v);
+            obj_set(&o_app, "search", js_str(&u.query().map(|q| format!("?{q}")).unwrap_or_default()));
+            obj_set(&o_app, "href", js_str(u.as_str()));
+            Ok(Value::Undefined)
+        }));
+        let u_str = url_cell.clone();
+        obj_set(&sp, "toString", fn_val(move |_, _, _| {
+            Ok(js_str(u_str.borrow().query().unwrap_or("")))
+        }));
+        obj_set(&o, "searchParams", sp);
         obj_set(&o, "toString", fn_val(|this, _, _| Ok(obj_get(&this, "href"))));
         Ok(o)
     }));
@@ -2110,7 +2416,7 @@ pub fn install_web_globals(base_origin: &str) {
         "History", "Location", "Navigator", "Screen", "Storage", "MediaQueryList", "AbortSignal",
         "XMLHttpRequest", "IDBDatabase", "IDBTransaction", "IDBObjectStore", "IDBRequest",
         "IDBOpenDBRequest", "IDBIndex", "IDBCursor", "IDBKeyRange", "WebAssembly", "CSS",
-        "Image", "Audio", "Option", "ReadableStream", "WritableStream", "TransformStream",
+        "Option", "ReadableStream", "WritableStream", "TransformStream",
         "CompressionStream", "DecompressionStream", "Notification", "AudioContext",
     ] {
         let c = ctor_val(|_, _, _| Ok(Value::object()));
@@ -2121,6 +2427,31 @@ pub fn install_web_globals(base_origin: &str) {
         }
         runtime::set_global(ctor_name, c);
     }
+    let audio_ctor = ctor_val(|_, _, _| {
+        let o = Value::object();
+        obj_set(&o, "canPlayType", fn_val(|_, _, _| Ok(js_str(""))));
+        obj_set(&o, "play", fn_val(|_, _, _| Ok(runtime::promise::resolved(Value::Undefined))));
+        obj_set(&o, "pause", fn_val(|_, _, _| Ok(Value::Undefined)));
+        obj_set(&o, "load", fn_val(|_, _, _| Ok(Value::Undefined)));
+        obj_set(&o, "setAttribute", fn_val(|_, _, _| Ok(Value::Undefined)));
+        obj_set(&o, "addEventListener", fn_val(|_, _, _| Ok(Value::Undefined)));
+        obj_set(&o, "removeEventListener", fn_val(|_, _, _| Ok(Value::Undefined)));
+        Ok(o)
+    });
+    let audio_proto = Value::object();
+    obj_set(&audio_proto, "canPlayType", fn_val(|_, _, _| Ok(js_str(""))));
+    obj_set(&audio_ctor, "prototype", audio_proto);
+    runtime::set_global("Audio", audio_ctor);
+    let img_ctor = ctor_val(|_, _, _| {
+        let o = Value::object();
+        obj_set(&o, "setAttribute", fn_val(|_, _, _| Ok(Value::Undefined)));
+        obj_set(&o, "addEventListener", fn_val(|_, _, _| Ok(Value::Undefined)));
+        obj_set(&o, "removeEventListener", fn_val(|_, _, _| Ok(Value::Undefined)));
+        obj_set(&o, "decode", fn_val(|_, _, _| Ok(runtime::promise::resolved(Value::Undefined))));
+        Ok(o)
+    });
+    obj_set(&img_ctor, "prototype", Value::object());
+    runtime::set_global("Image", img_ctor);
     runtime::set_global("URLSearchParams", ctor_val(|_, _, args| {
         let init = args.first().map(val_to_string).unwrap_or_default();
         let map = Rc::new(RefCell::new(BTreeMap::<String, String>::new()));
@@ -2180,6 +2511,15 @@ pub fn install_web_globals(base_origin: &str) {
     }));
     runtime::set_global("scrollTo", fn_val(|_, _, _| Ok(Value::Undefined)));
     runtime::set_global("scrollBy", fn_val(|_, _, _| Ok(Value::Undefined)));
+    runtime::set_global("open", fn_val(|_, _, args| {
+        if let Some(u) = args.first().map(val_to_string) {
+            let resolved = resolve_script_url(&u);
+            if resolved.starts_with("http://") || resolved.starts_with("https://") {
+                open_external_url(&resolved);
+            }
+        }
+        Ok(Value::Null)
+    }));
     runtime::set_global("WebSocket", ctor_val(|_, _, args| {
         let url = args.first().map(val_to_string).unwrap_or_default();
         HOST.with(|h| h.borrow().trace_msg("websocket", &format!("new WebSocket({url})")));

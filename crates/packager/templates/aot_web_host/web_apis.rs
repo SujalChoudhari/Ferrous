@@ -1042,7 +1042,7 @@ fn finish_idb_request_tx(
                 s.pending == 0 && !s.closed
             };
             if should_check {
-                schedule_tx_complete_check(ts.clone(), 80);
+                schedule_tx_complete_check(ts.clone(), 10);
             }
         }
         Ok(Value::Undefined)
@@ -1482,7 +1482,7 @@ fn make_idb_db(name: String) -> Value {
             schedule_tx_complete_check(ts_cm.clone(), 0);
             Ok(Value::Undefined)
         }));
-        schedule_tx_complete_check(tx_state, 150);
+        schedule_tx_complete_check(tx_state, 20);
         Ok(tx)
     }));
     obj_set(&db, "onversionchange", Value::Null);

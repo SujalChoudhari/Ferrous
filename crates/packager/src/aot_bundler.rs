@@ -308,17 +308,44 @@ fn run_gui() -> Result<(), String> {{
     let webview = WebViewBuilder::new()
         .with_html(painter_html)
         .with_devtools({})
+        .with_navigation_handler(|url| {{
+            // Keep the painter shell pinned; route external http(s) navigations to the OS browser.
+            if url.starts_with("http://") || url.starts_with("https://") {{
+                web_host::open_external_url(&url);
+                false
+            }} else {{
+                url == "about:blank" || url.starts_with("data:")
+            }}
+        }})
+        .with_new_window_req_handler(|url, _| {{
+            if url.starts_with("http://") || url.starts_with("https://") {{
+                web_host::open_external_url(&url);
+            }}
+            wry::NewWindowResponse::Deny
+        }})
         .with_ipc_handler(move |req| {{
             let _ = proxy.send_event(req.body().to_string());
         }})
         .build(&window)
         .map_err(|e| e.to_string())?;
     let mut painter_ready = false;
+    let flush_patches = |wv: &wry::WebView| -> bool {{
+        let patches = web_host::take_patches();
+        if patches.is_empty() {{
+            return false;
+        }}
+        for chunk in patches.chunks(256) {{
+            if let Ok(batch) = serde_json::to_string(chunk) {{
+                let _ = wv.evaluate_script(&format!("window.__ferrousApplyPatches && window.__ferrousApplyPatches({{batch}});"));
+            }}
+        }}
+        true
+    }};
     event_loop.run(move |event, _, control_flow| {{
-        *control_flow = ControlFlow::WaitUntil(std::time::Instant::now() + std::time::Duration::from_millis(50));
         match event {{
             Event::WindowEvent {{ event: WindowEvent::CloseRequested, .. }} => {{
                 *control_flow = ControlFlow::Exit;
+                return;
             }}
             Event::UserEvent(raw) => {{
                 if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&raw) {{
@@ -329,14 +356,20 @@ fn run_gui() -> Result<(), String> {{
                         Some("painter_err") => {{
                             eprintln!("[painter-err] {{}}", msg.get("msg").and_then(|v| v.as_str()).unwrap_or("?"));
                         }}
+                        Some("open_external") => {{
+                            if let Some(url) = msg.get("url").and_then(|v| v.as_str()) {{
+                                web_host::open_external_url(url);
+                            }}
+                        }}
                         Some("ui_event") => {{
                             let ev_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
                             let tid = msg.get("targetId").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let href = msg.get("href").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
                             let key = msg.get("key").and_then(|v| v.as_str()).unwrap_or("");
                             let val = msg.get("value").and_then(|v| v.as_str()).unwrap_or("");
                             let x = msg.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
                             let y = msg.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                            web_host::dispatch_ui_event(tid, ev_type, key, val, x, y);
+                            web_host::dispatch_ui_event_with_href(tid, ev_type, key, val, x, y, href);
                         }}
                         Some("resize") => {{
                             let w = msg.get("width").and_then(|v| v.as_f64()).unwrap_or(1100.0);
@@ -349,20 +382,26 @@ fn run_gui() -> Result<(), String> {{
             }}
             Event::MainEventsCleared => {{
                 if !painter_ready {{
+                    *control_flow = ControlFlow::WaitUntil(std::time::Instant::now() + std::time::Duration::from_millis(8));
                     return;
                 }}
-                web_host::drain_timers_and_jobs(16);
-                let patches = web_host::take_patches();
-                if !patches.is_empty() {{
-                    for chunk in patches.chunks(256) {{
-                        if let Ok(batch) = serde_json::to_string(chunk) {{
-                            let _ = webview.evaluate_script(&format!("window.__ferrousApplyPatches && window.__ferrousApplyPatches({{batch}});"));
-                        }}
-                    }}
+                let fired = web_host::drain_timers_and_jobs(64);
+                let patched = flush_patches(&webview);
+                let now = std::time::Instant::now();
+                if fired || patched {{
+                    *control_flow = ControlFlow::WaitUntil(now + std::time::Duration::from_millis(1));
+                }} else if let Some(due) = web_host::next_timer_due() {{
+                    let cap = now + std::time::Duration::from_millis(8);
+                    *control_flow = ControlFlow::WaitUntil(due.max(now + std::time::Duration::from_millis(1)).min(cap));
+                }} else {{
+                    *control_flow = ControlFlow::WaitUntil(now + std::time::Duration::from_millis(12));
                 }}
+                return;
             }}
             _ => {{}}
         }}
+        let now = std::time::Instant::now();
+        *control_flow = ControlFlow::WaitUntil(now + std::time::Duration::from_millis(8));
     }});
 }}
 "#,
